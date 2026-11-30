@@ -30,10 +30,6 @@ namespace GameServer
             }
         }
 
-        private int totalActionsProcessed;
-        private long frameCount;
-        internal ActionBatchMetrics LastBatchMetrics { get; private set; }
-
         public void EnqueueAction(Action action)
         {
             if (action == null)
@@ -46,13 +42,6 @@ namespace GameServer
             {
                 nextQueue.Add((action, false));
             }
-        }
-
-        public void UpdateMain()
-        {
-            long started = Stopwatch.GetTimestamp();
-            var batch = DrainActions();
-            LastBatchMetrics = TickPacer.WaitUntil(started + TickPacer.Period, batch);
         }
 
         internal ActionBatchMetrics DrainActions()
@@ -75,7 +64,6 @@ namespace GameServer
                 try
                 {
                     action();
-                    totalActionsProcessed++;
                     succeeded++;
                 }
                 catch (Exception ex)
@@ -92,46 +80,12 @@ namespace GameServer
 
             actionQueue.Clear();
             double actionMs = Stopwatch.GetElapsedTime(actionStart).TotalMilliseconds;
-            frameCount++;
-            return LastBatchMetrics = new ActionBatchMetrics(actionMs, 0, actionsThisFrame, succeeded, failed);
-        }
-
-        public int GetPendingActionCount()
-        {
-            lock (queueLock)
-            {
-                return nextQueue.Count + actionQueue.Count;
-            }
+            return new ActionBatchMetrics(actionMs, 0, actionsThisFrame, succeeded, failed);
         }
 
         internal int GetWaitingActionCount()
         {
             lock (queueLock) return nextQueue.Count;
-        }
-
-        public int GetTotalActionsProcessed()
-        {
-            return totalActionsProcessed;
-        }
-
-        public long GetFrameCount()
-        {
-            return frameCount;
-        }
-
-        public void ResetStats()
-        {
-            lock (queueLock)
-            {
-                actionQueue.Clear();
-                nextQueue.Clear();
-                gameplayOutstanding = 0;
-                GameplayPeak = 0;
-                GameplayRejected = 0;
-            }
-
-            totalActionsProcessed = 0;
-            frameCount = 0;
         }
 
     }

@@ -158,7 +158,8 @@ public sealed class MatchLifecycleTests
         Assert.Equal(otherMap.Cast<int>(), otherRoom.mapData.Cast<int>());
 
         var (x, y) = (otherPlayer.x + 0.0625f, otherPlayer.y);
-        ServerHandle.PlayerMovement(third, otherRoom.Id, otherRoundId, x, y, now: 0);
+        third.tcp.SessionToken = ProtocolV2.NewSessionToken();
+        ServerHandle.PlayerMovement(third, otherRoom.Id, otherRoundId, x, y, moveSeq: 1, now: 0);
         Assert.Equal((x, y), (otherPlayer.x, otherPlayer.y));
 
         otherRoom.UpdateRound(long.MaxValue);

@@ -252,7 +252,6 @@ namespace GameServer
                     }
                 }
             }
-            Console.WriteLine("[MAP] Da khoi tao ban do Custom 17x15 tren Server thanh cong!");
         }
 
         private static bool IsSpawnSafeZone(int col, int row)

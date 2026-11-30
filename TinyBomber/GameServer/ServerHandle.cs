@@ -8,6 +8,8 @@ namespace GameServer
 {
     class ServerHandle
     {
+        private static long lastHandshakeWarning;
+
         internal static void ClientHello(Client slot, Client.TCP connection, int version, int slotId,
             string username, long? now = null)
         {
@@ -15,7 +17,8 @@ namespace GameServer
 
             if (version != ProtocolV5.Version || slotId != slot.id)
             {
-                Console.WriteLine(version != ProtocolV5.Version
+                if (Server.ShouldLog(ref lastHandshakeWarning))
+                    Console.Error.WriteLine(version != ProtocolV5.Version
                     ? $"Client protocol version {version} does not match {ProtocolV5.Version}."
                     : $"ClientHello slot does not match connection {slot.id}.");
                 Server.Disconnect(slot.id, connection);
@@ -24,7 +27,6 @@ namespace GameServer
 
             if (connection.SessionToken != null) return;
             byte[] sessionToken = ProtocolV2.NewSessionToken();
-            connection.AcceptedProtocolVersion = version;
             connection.SessionToken = sessionToken;
             slot.Username = username;
             ServerSend.SessionGranted(connection, sessionToken);
@@ -61,12 +63,12 @@ namespace GameServer
         }
 
         internal static void UdpMovement(Client slot, Client.TCP connection, Client.UDP udp, IPEndPoint endpoint,
-            byte[] token, int roomId, int roundId, float x, float y, long? now = null, long? moveSeq = null)
+            byte[] token, int roomId, int roundId, float x, float y, long moveSeq, long? now = null)
         {
             if (slot.tcp != connection || slot.udp != udp || !slot.IsReady ||
                 !endpoint.Equals(udp.endPoint) || !HasToken(connection, token)) return;
 
-            PlayerMovement(slot, roomId, roundId, x, y, now, moveSeq);
+            PlayerMovement(slot, roomId, roundId, x, y, moveSeq, now);
         }
 
         internal static void UdpHealthProbe(Client slot, Client.TCP connection, Client.UDP udp, IPEndPoint endpoint,
@@ -82,20 +84,19 @@ namespace GameServer
             connection.SessionToken is byte[] expected && CryptographicOperations.FixedTimeEquals(expected, token);
 
         public static void PlayerMovement(Client slot, int roomId, int roundId, float x, float y,
-            long? now = null, long? moveSeq = null)
+            long moveSeq, long? now = null)
         {
-            if (slot.tcp.UsesMovementOrdering != moveSeq.HasValue) return;
-            if (slot.Room is not GameLogic room || !room.AcceptsInput(slot, roomId, roundId))
+            if (!slot.IsReady || slot.tcp.SessionToken == null ||
+                slot.Room is not GameLogic room || !room.AcceptsInput(slot, roomId, roundId))
             {
                 EventMetrics.Record(ServerEvent.MoveScopeRejected);
                 return;
             }
 
             Player player = slot.player!;
-            if (moveSeq is long sequence &&
-                (!slot.IsReady || slot.tcp.SessionToken == null || !player.TryMarkMovementProcessed(sequence)))
+            if (!player.TryMarkMovementProcessed(moveSeq))
             {
-                EventMetrics.Record(slot.IsReady && slot.tcp.SessionToken != null ? ServerEvent.MoveStale : ServerEvent.MoveScopeRejected);
+                EventMetrics.Record(ServerEvent.MoveStale);
                 return;
             }
 
@@ -105,7 +106,7 @@ namespace GameServer
             {
                 EventMetrics.Record(ServerEvent.MoveAccepted);
                 player.AcceptMovement(x, y, moveSeq, appliedAt);
-                if (moveSeq.HasValue) ServerSend.AcknowledgeMovement(room, slot, player);
+                ServerSend.AcknowledgeMovement(room, slot, player);
                 ServerSend.BroadcastPlayerPosition(room, player);
             }
             else

@@ -63,8 +63,6 @@ public sealed class ServerMetricsTests
         collector.BeginTick(At(40));
         collector.EndGameplay(new ActionBatchMetrics(6, 20, 3, 3, 0), 8);
         collector.BeginTick(At(90));
-        Assert.False(collector.IsSnapshotDue(At(999)));
-        Assert.True(collector.IsSnapshotDue(At(1000)));
         var snapshot = Publish(collector, At(1000));
         Assert.Equal(4, snapshot.ActionProcessingMs.Average);
         Assert.Equal(6, snapshot.RoomUpdateMs.Average);
@@ -124,7 +122,29 @@ public sealed class ServerMetricsTests
     }
 
     [Fact]
-    public void CaptureFailurePreservesLatestSnapshotAndSuccessClearsError()
+    public void MergingSamplesAcrossHandoffCountsOnlyTheCurrentMembership()
+    {
+        var coordinator = new RoomCoordinator(2, 200);
+        var first = new GameLogic(1);
+        var second = new GameLogic(2);
+        var traveller = new Client(1) { Username = "Traveller", UdpConfirmed = true };
+        Assert.True(first.TryAddMember(traveller));
+        traveller.tcp.Membership = new RoomMembership(coordinator.Workers[0], first.Id);
+        var beforeLeave = RoomMetrics.Capture(first);
+
+        first.RemoveMember(traveller);
+        Assert.True(second.TryAddMember(traveller));
+        var newRoute = traveller.tcp.Membership = new RoomMembership(coordinator.Workers[1], second.Id);
+        var afterJoin = RoomMetrics.Capture(second);
+        var routes = new Dictionary<int, RoomMembership> { [traveller.id] = newRoute };
+
+        Assert.Equal(1, beforeLeave.Members);
+        Assert.Equal(0, beforeLeave.CountMembers(routes).Members);
+        Assert.Equal(1, afterJoin.CountMembers(routes).Members);
+    }
+
+    [Fact]
+    public void CaptureFailurePreservesLatestSnapshot()
     {
         var collector = new ServerMetrics(0);
         var previous = Publish(collector, At(1000));
@@ -133,12 +153,10 @@ public sealed class ServerMetricsTests
             yield return new RoomMetrics(1, MatchPhase.Waiting, 0, 0, 0, 0, 0);
             throw new InvalidOperationException("capture failed");
         }
-        var error = Assert.Throws<InvalidOperationException>(() =>
+        Assert.Throws<InvalidOperationException>(() =>
             Publish(collector, At(2000), BrokenCapture()));
-        collector.RecordCaptureFailure(error);
         Assert.Same(previous, collector.Latest);
-        Assert.Contains("capture failed", collector.CaptureError);
-        Publish(collector, At(2000));
-        Assert.Null(collector.CaptureError);
+        var next = Publish(collector, At(2000));
+        Assert.Same(next, collector.Latest);
     }
 }

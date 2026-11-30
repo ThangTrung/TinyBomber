@@ -275,7 +275,7 @@ public sealed class DisconnectTeardownTests(ITestOutputHelper output)
             {
                 await peers[0].SendAsync(ClientPackets.placeBomb, token, room.Id, round - 1);
                 await DrainAsync(1, token);
-                ServerHandle.PlayerMovement(first, room.Id, round - 1, players[0].x, players[0].y, 0, 99);
+                ServerHandle.PlayerMovement(first, room.Id, round - 1, players[0].x, players[0].y, 99, 0);
                 Assert.Equal(0, room.ActiveBombCount(players[0]));
                 Assert.Equal(0, players[0].LastProcessedMoveSeq);
             }

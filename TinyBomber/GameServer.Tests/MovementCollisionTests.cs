@@ -124,7 +124,8 @@ public sealed class MovementCollisionTests
     private void MoveAndExpect(Client slot, (float X, float Y) target, (float X, float Y) expected)
     {
         now += Stopwatch.Frequency / 10;
-        ServerHandle.PlayerMovement(slot, room.Id, room.RoundId, target.X, target.Y, now);
+        slot.tcp.SessionToken ??= ProtocolV2.NewSessionToken();
+        ServerHandle.PlayerMovement(slot, room.Id, room.RoundId, target.X, target.Y, slot.player!.LastProcessedMoveSeq + 1, now);
 
         Assert.Equal(expected, (slot.player!.x, slot.player.y));
     }

@@ -30,7 +30,7 @@ namespace GameServer.Tests
                 queue.EnqueueAction(() => results.Add(index));
             }
 
-            queue.UpdateMain();
+            queue.DrainActions();
 
             Assert.Equal(10, results.Count);
             for (int i = 0; i < 10; i++)
@@ -49,7 +49,7 @@ namespace GameServer.Tests
                 queue.EnqueueAction(() => Interlocked.Increment(ref executedCount));
             }
 
-            queue.UpdateMain();
+            queue.DrainActions();
 
             Assert.Equal(5, executedCount);
 
@@ -58,7 +58,7 @@ namespace GameServer.Tests
                 queue.EnqueueAction(() => Interlocked.Increment(ref executedCount));
             }
 
-            queue.UpdateMain();
+            queue.DrainActions();
 
             Assert.Equal(8, executedCount);
         }
@@ -84,9 +84,7 @@ namespace GameServer.Tests
                 t.Join(); 
             }
 
-            queue.UpdateMain();
-
-            Assert.Equal(actionCount, queue.GetTotalActionsProcessed());
+            Assert.Equal(actionCount, queue.DrainActions().Succeeded);
         }
 
         [Fact]
@@ -101,15 +99,14 @@ namespace GameServer.Tests
                 queue.EnqueueAction(() => Interlocked.Increment(ref executedAfterException));
             });
 
-            queue.UpdateMain();
+            var batch = queue.DrainActions();
 
             Assert.Equal(1, executedAfterException);
-            Assert.Equal(1, queue.LastBatchMetrics.Failed);
-            Assert.Equal(1, queue.LastBatchMetrics.Succeeded);
-            Assert.Equal(2, queue.LastBatchMetrics.BatchSize);
+            Assert.Equal(1, batch.Failed);
+            Assert.Equal(1, batch.Succeeded);
+            Assert.Equal(2, batch.BatchSize);
             Assert.Equal(1, queue.GetWaitingActionCount());
-            Assert.Equal(1, queue.GetWaitingActionCount());
-            queue.UpdateMain();
+            queue.DrainActions();
             Assert.Equal(2, executedAfterException);
             Assert.Equal(0, queue.GetWaitingActionCount());
         }
@@ -127,12 +124,15 @@ namespace GameServer.Tests
         {
             int frameCount = 0;
 
+            long deadline = Stopwatch.GetTimestamp() + TickPacer.Period;
             var stopwatch = Stopwatch.StartNew();
 
             for (int i = 0; i < 30; i++)
             {
                 queue.EnqueueAction(() => Interlocked.Increment(ref frameCount));
-                queue.UpdateMain();
+                var batch = queue.DrainActions();
+                TickPacer.WaitUntil(deadline, batch);
+                deadline = TickPacer.Next(deadline, Stopwatch.GetTimestamp());
             }
 
             stopwatch.Stop();
@@ -144,24 +144,24 @@ namespace GameServer.Tests
         [Fact]
         public void ThreadManager_PendingActionCount_ReturnsCorrectCount()
         {
-            Assert.Equal(0, queue.GetPendingActionCount());
+            Assert.Equal(0, queue.GetWaitingActionCount());
 
             queue.EnqueueAction(() => { });
-            Assert.Equal(1, queue.GetPendingActionCount());
+            Assert.Equal(1, queue.GetWaitingActionCount());
 
             queue.EnqueueAction(() => { });
             queue.EnqueueAction(() => { });
-            Assert.Equal(3, queue.GetPendingActionCount());
+            Assert.Equal(3, queue.GetWaitingActionCount());
 
-            queue.UpdateMain();
-            Assert.Equal(0, queue.GetPendingActionCount());
+            queue.DrainActions();
+            Assert.Equal(0, queue.GetWaitingActionCount());
         }
 
         [Fact]
         public void ThreadManager_EnqueueNull_DoesNotThrow()
         {
             queue.EnqueueAction(null!);
-            queue.UpdateMain();
+            queue.DrainActions();
         }
 
         [Fact]
@@ -175,48 +175,9 @@ namespace GameServer.Tests
                 queue.EnqueueAction(() => Interlocked.Increment(ref executedCount));
             }
 
-            int frameCounter = 0;
-            while (queue.GetPendingActionCount() > 0 && frameCounter < 1000)
-            {
-                queue.UpdateMain();
-                frameCounter++;
-            }
-
+            Assert.Equal(actionCount, queue.DrainActions().Succeeded);
             Assert.Equal(actionCount, executedCount);
-            Assert.Equal(actionCount, queue.GetTotalActionsProcessed());
-        }
-
-        [Fact]
-        public void ThreadManager_GetFrameCount_IncrementsCorrectly()
-        {
-            Assert.Equal(0, queue.GetFrameCount());
-
-            queue.UpdateMain();
-            Assert.Equal(1, queue.GetFrameCount());
-
-            queue.UpdateMain();
-            Assert.Equal(2, queue.GetFrameCount());
-
-            queue.UpdateMain();
-            Assert.Equal(3, queue.GetFrameCount());
-        }
-
-        [Fact]
-        public void ThreadManager_ResetStats_ResetsCounters()
-        {
-            for (int i = 0; i < 5; i++)
-            {
-                queue.EnqueueAction(() => { });
-            }
-            queue.UpdateMain();
-
-            Assert.Equal(5, queue.GetTotalActionsProcessed());
-            Assert.Equal(1, queue.GetFrameCount());
-
-            queue.ResetStats();
-
-            Assert.Equal(0, queue.GetTotalActionsProcessed());
-            Assert.Equal(0, queue.GetFrameCount());
+            Assert.Equal(0, queue.GetWaitingActionCount());
         }
     }
 }

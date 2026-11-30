@@ -131,7 +131,7 @@ public sealed class MovementOrderingTests
             room.Id, room.RoundId, 0.08f, 0f, now: 0, moveSeq: high);
         ServerHandle.UdpMovement(mover, new Client.TCP(mover.id), udp, endpoint, token,
             room.Id, room.RoundId, 0.08f, 0f, now: 0, moveSeq: high);
-        ServerHandle.UdpMovement(mover, tcp, new Client.UDP(mover.id), endpoint, token,
+        ServerHandle.UdpMovement(mover, tcp, new Client.UDP(), endpoint, token,
             room.Id, room.RoundId, 0.08f, 0f, now: 0, moveSeq: high);
         ServerHandle.PlayerMovement(mover, room.Id + 1, room.RoundId, 0.08f, 0f, now: 0, moveSeq: high);
         ServerHandle.PlayerMovement(mover, room.Id, room.RoundId + 1, 0.08f, 0f, now: 0, moveSeq: high);
@@ -343,12 +343,12 @@ public sealed class MovementOrderingTests
             using (Packet hello = await ReadFrameAsync(peerStream, cancellation))
                 Assert.Equal((ProtocolV5.Version, peer.id), ProtocolV2.ReadServerHello(hello));
 
-            mover.tcp.AcceptedProtocolVersion = ProtocolV3.Version;
+            mover.tcp.SessionToken = null;
             SendTcp(100, 0.06f);
             SendUdp(100, 0.06f);
             Assert.Equal(0, TestHost.Waiting);
             Assert.Equal((0L, 0L), Watermarks);
-            mover.tcp.AcceptedProtocolVersion = ProtocolV5.Version;
+            mover.tcp.SessionToken = ownerToken;
             using (var legacy = ProtocolV2.CreateUdpPlayerMovement(mover.id, ownerToken, room.Id, room.RoundId, 0.06f, 0f))
                 udpDispatch.Invoke(null, new object[] { legacy.ToArray(), endpoint, udpSender });
             using (var legacy = new Packet((int)ClientPackets.playerMovement))
@@ -729,16 +729,15 @@ public sealed class MovementOrderingTests
         long now = Stopwatch.Frequency * ms / 1000;
         if (viaUdp)
             ServerHandle.UdpMovement(mover, mover.tcp, mover.udp, endpoint, mover.tcp.SessionToken!,
-                room.Id, room.RoundId, x, y, now, sequence);
+                room.Id, room.RoundId, x, y, sequence, now);
         else
-            ServerHandle.PlayerMovement(mover, room.Id, room.RoundId, x, y, now, sequence);
+            ServerHandle.PlayerMovement(mover, room.Id, room.RoundId, x, y, sequence, now);
     }
 
     private static void MakeReady(Client slot)
     {
         slot.Username = $"Player {slot.id}";
         slot.UdpConfirmed = true;
-        slot.tcp.AcceptedProtocolVersion = ProtocolV5.Version;
         slot.tcp.SessionToken = ProtocolV2.NewSessionToken();
     }
 }

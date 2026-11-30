@@ -1,7 +1,6 @@
 using GameShared;
 using System;
 using System.Globalization;
-using System.Text;
 
 namespace GameServer
 {
@@ -20,18 +19,24 @@ namespace GameServer
             return TryParseOptions(args, out maxConnections, out dashboardPort, out _);
         }
 
-        internal static bool TryParseOptions(string[] args, out int maxConnections, out int? dashboardPort, out int workers)
+        internal static bool TryParseOptions(string[] args, out int maxConnections, out int? dashboardPort, out int workers) => TryParseOptions(args, out maxConnections, out dashboardPort, out workers, out _);
+
+        internal static bool TryParseOptions(string[] args, out int maxConnections, out int? dashboardPort,
+            out int workers, out bool metricsCsv)
         {
+            metricsCsv = false;
             workers = 4;
             bool hasWorkers = false;
             maxConnections = DefaultMaxConnections;
             dashboardPort = null;
             bool hasLimit = false;
-            for (int i = 0; i < args.Length; i += 2)
+            for (int i = 0; i < args.Length; i++)
             {
-                if (i + 1 >= args.Length || !int.TryParse(args[i+1], NumberStyles.Integer,
+                string option = args[i];
+                if (option == "--metrics-csv" && !metricsCsv) { metricsCsv = true; continue; }
+                if (i + 1 >= args.Length || !int.TryParse(args[++i], NumberStyles.Integer,
                     CultureInfo.InvariantCulture, out int value)) return false;
-                switch (args[i])
+                switch (option)
                 {
                     case "--max-connections" when !hasLimit && value is >= 1 and <= MaxConnectionSlots:
                         maxConnections = value;
@@ -50,57 +55,21 @@ namespace GameServer
             return true;
         }
 
-        static void TestEncryption()
-        {
-            Console.WriteLine("[TEST] Starting encryption test...");
-
-            using (Packet sendPacket = new Packet((int)ServerPackets.welcome))
-            {
-                sendPacket.Write("Test Message");
-                sendPacket.WriteLength();
-                sendPacket.EncryptPayload();
-                byte[] encrypted = sendPacket.ToArray();
-
-                Console.WriteLine($"[TEST] Encrypted packet: {encrypted.Length} bytes");
-
-                using (Packet rxPacket = new Packet(encrypted))
-                {
-                    rxPacket.DecryptPayload();
-
-                    int packetLength = rxPacket.ReadInt();
-
-                    int id = rxPacket.ReadInt();
-                    string msg = rxPacket.ReadString();
-
-                    Console.WriteLine($"[TEST] Decrypted: ID={id}, Message={msg}");
-
-                    if (msg == "Test Message")
-                    {
-                        Console.WriteLine("[TEST] ✅ ENCRYPTION WORKING!");
-                        return;
-                    }
-                }
-            }
-
-            Console.WriteLine("[TEST] ❌ ENCRYPTION FAILED!");
-        }
-
         static async Task<int> Main(string[] args)
         {
-            if (!TryParseOptions(args, out int maxConnections, out int? dashboardPort, out int workers))
+            if (!TryParseOptions(args, out int maxConnections, out int? dashboardPort, out int workers, out bool metricsCsv))
             {
                 Console.Error.WriteLine(
-                    $"Cách dùng: GameServer [--max-connections <số nguyên từ 1 đến {MaxConnectionSlots}>] [--dashboard-port <1–65535>] [--workers <1|2|4|8>]. " +
+                    $"Cách dùng: GameServer [--max-connections <số nguyên từ 1 đến {MaxConnectionSlots}>] [--dashboard-port <1–65535>] [--workers <1|2|4|8>] [--metrics-csv]. " +
                     $"Mặc định: {DefaultMaxConnections}.");
                 return 2;
             }
 
             Console.OutputEncoding = System.Text.Encoding.UTF8;
             Console.Title = "Tiny Bomber Server";
-            //TestEncryption();
             Console.WriteLine($"[INFO] MaxConnections = {maxConnections}");
             long started = System.Diagnostics.Stopwatch.GetTimestamp();
-            Server.Start(maxConnections, Constants.PORT, workers);
+            Server.Start(maxConnections, Constants.PORT, workers, dashboardPort.HasValue || metricsCsv, metricsCsv);
             Monitoring.MonitoringDashboard? dashboard = null;
             try
             {
@@ -109,7 +78,7 @@ namespace GameServer
                     try
                     {
                         dashboard = await Monitoring.MonitoringDashboard.StartAsync(port, started,
-                            () => Server.LatestMetrics, () => Server.ExporterStatus, () => Server.MetricsCaptureError != null);
+                            maxConnections, () => Server.LatestMetrics);
                         if (dashboard != null) Console.WriteLine($"[MONITOR] {dashboard.Address}");
                     }
                     catch (Exception error)
@@ -126,6 +95,7 @@ namespace GameServer
                 {
                     if (dashboard != null) await dashboard.DisposeAsync();
                 }
+                catch (Exception error) { Console.Error.WriteLine($"[MONITOR] Shutdown: {error.Message}"); }
                 finally { Server.Shutdown(); }
             }
 

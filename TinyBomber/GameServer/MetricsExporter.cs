@@ -5,15 +5,14 @@ using System.Threading.Channels;
 namespace GameServer;
 
 internal sealed record MetricsExporterStatus(
-    long DroppedSnapshots, long PendingSnapshots, long LastConsoleSampleId,
-    long LastCsvSampleId, bool CsvFilesClosed, string? ConsoleError, string? CsvError);
+    long DroppedSnapshots, long PendingSnapshots,
+    long LastCsvSampleId, bool CsvFilesClosed, string? CsvError);
 
 internal sealed record MetricsExporterStopResult(bool Completed, MetricsExporterStatus Status);
 
 internal sealed class MetricsExporter
 {
     internal const int QueueCapacity = 64;
-    private const int ConsoleRoomLimit = 4;
     private readonly Channel<ServerMetricsSnapshot> queue = Channel.CreateBounded<ServerMetricsSnapshot>(
         new BoundedChannelOptions(QueueCapacity)
         {
@@ -22,28 +21,26 @@ internal sealed class MetricsExporter
             SingleWriter = true,
             AllowSynchronousContinuations = false
         });
-    private readonly TextWriter console;
-    private readonly Func<(TextWriter Server, TextWriter Rooms)> openCsv;
+    private readonly Func<(TextWriter Server, TextWriter Rooms, TextWriter Workers)> openCsv;
     private readonly Task worker;
     private long dropped;
     private long pending;
-    private long lastConsoleSampleId;
     private long lastCsvSampleId;
     private int csvFilesClosed;
-    private string? consoleError;
     private string? csvError;
 
     internal string ServerCsvPath { get; }
     internal string RoomCsvPath { get; }
+    internal string WorkerCsvPath { get; }
 
-    internal MetricsExporter(string directory, TextWriter? console = null,
-        Func<(TextWriter Server, TextWriter Rooms)>? openCsv = null)
+    internal MetricsExporter(string directory,
+        Func<(TextWriter Server, TextWriter Rooms, TextWriter Workers)>? openCsv = null)
     {
-        this.console = console ?? Console.Out;
         string stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'", CultureInfo.InvariantCulture);
         string runId = $"{stamp}_{Environment.ProcessId}_{Guid.NewGuid():N}";
         ServerCsvPath = Path.Combine(directory, $"server_metrics_{runId}.csv");
         RoomCsvPath = Path.Combine(directory, $"room_metrics_{runId}.csv");
+        WorkerCsvPath = Path.Combine(directory, $"worker_metrics_{runId}.csv");
         this.openCsv = openCsv ?? OpenCsv;
         worker = Task.Run(RunAsync);
     }
@@ -61,8 +58,8 @@ internal sealed class MetricsExporter
 
     internal MetricsExporterStatus ReadStatus() => new(
         Interlocked.Read(ref dropped), Interlocked.Read(ref pending),
-        Interlocked.Read(ref lastConsoleSampleId), Interlocked.Read(ref lastCsvSampleId),
-        Volatile.Read(ref csvFilesClosed) != 0, Volatile.Read(ref consoleError), Volatile.Read(ref csvError));
+        Interlocked.Read(ref lastCsvSampleId),
+        Volatile.Read(ref csvFilesClosed) != 0, Volatile.Read(ref csvError));
 
     internal async Task<MetricsExporterStopResult> StopAsync(TimeSpan? timeout = null)
     {
@@ -85,39 +82,43 @@ internal sealed class MetricsExporter
         string csv = status.CsvError != null ? $"lỗi {status.CsvError}"
             : status.CsvFilesClosed ? "đã flush/đóng" : "chưa xác nhận flush/đóng";
         return $"[METRICS] shutdown={(result.Completed ? "worker hoàn tất" : "TIMEOUT khi chờ exporter")} " +
-            $"pending={status.PendingSnapshots} dropped={status.DroppedSnapshots} CSV={csv} " +
-            $"console_error={status.ConsoleError ?? "none"}";
+            $"pending={status.PendingSnapshots} dropped={status.DroppedSnapshots} CSV={csv}";
     }
 
-    private (TextWriter Server, TextWriter Rooms) OpenCsv()
+    private (TextWriter Server, TextWriter Rooms, TextWriter Workers) OpenCsv()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(ServerCsvPath)!);
-        var server = new StreamWriter(new FileStream(ServerCsvPath, FileMode.CreateNew,
-            FileAccess.Write, FileShare.Read), new UTF8Encoding(true));
+        var server = Open(ServerCsvPath);
+        TextWriter? rooms = null;
         try
         {
-            var rooms = new StreamWriter(new FileStream(RoomCsvPath, FileMode.CreateNew,
-                FileAccess.Write, FileShare.Read), new UTF8Encoding(true));
-            return (server, rooms);
+            rooms = Open(RoomCsvPath);
+            return (server, rooms, Open(WorkerCsvPath));
         }
         catch
         {
-            server.Dispose();
+            CloseCsv(server);
+            CloseCsv(rooms);
             throw;
         }
+
+        static StreamWriter Open(string path) => new(new FileStream(path, FileMode.CreateNew,
+            FileAccess.Write, FileShare.Read), new UTF8Encoding(true));
     }
 
     private async Task RunAsync()
     {
         TextWriter? server = null;
         TextWriter? rooms = null;
+        TextWriter? workers = null;
         try
         {
             try
             {
-                (server, rooms) = openCsv();
+                (server, rooms, workers) = openCsv();
                 server.WriteLine(ServerCsvHeader);
                 rooms.WriteLine(RoomCsvHeader);
+                workers.WriteLine(WorkerCsvHeader);
             }
             catch (Exception ex) { RecordCsvError(ex); }
 
@@ -128,27 +129,18 @@ internal sealed class MetricsExporter
                 {
                     if (lastSampleId.HasValue && snapshot.SampleId <= lastSampleId) continue;
                     long droppedAtWrite = Interlocked.Read(ref dropped);
-                    if (consoleError == null)
-                    {
-                        try
-                        {
-                            console.WriteLine(FormatConsole(snapshot, droppedAtWrite, csvError));
-                            Interlocked.Exchange(ref lastConsoleSampleId, snapshot.SampleId);
-                        }
-                        catch (Exception ex)
-                        {
-                            Volatile.Write(ref consoleError, Describe(ex));
-                        }
-                    }
                     if (csvError == null)
                     {
                         try
                         {
                             foreach (var room in snapshot.Rooms)
                                 rooms!.WriteLine(FormatRoomCsv(snapshot, room));
+                            foreach (var worker in snapshot.Workers)
+                                workers!.WriteLine(FormatWorkerCsv(snapshot, worker));
                             rooms!.Flush();
+                            workers!.Flush();
                             // The summary follows all room rows for this sample.
-                            server!.WriteLine(FormatServerCsv(snapshot, droppedAtWrite, consoleError, csvError));
+                            server!.WriteLine(FormatServerCsv(snapshot, droppedAtWrite));
                             server.Flush();
                             Interlocked.Exchange(ref lastCsvSampleId, snapshot.SampleId);
                         }
@@ -161,14 +153,10 @@ internal sealed class MetricsExporter
         }
         finally
         {
-            try
-            {
-                if (consoleError == null) console.Flush();
-            }
-            catch (Exception ex) { Volatile.Write(ref consoleError, Describe(ex)); }
             bool serverClosed = CloseCsv(server);
             bool roomsClosed = CloseCsv(rooms);
-            if (serverClosed && roomsClosed) Volatile.Write(ref csvFilesClosed, 1);
+            bool workersClosed = CloseCsv(workers);
+            if (serverClosed && roomsClosed && workersClosed) Volatile.Write(ref csvFilesClosed, 1);
         }
     }
 
@@ -187,27 +175,16 @@ internal sealed class MetricsExporter
         Interlocked.CompareExchange(ref csvError, Describe(error), null);
 
     private static string Describe(Exception error) => $"{error.GetType().Name}: {error.Message}";
-    private static string Number(double? value) => value?.ToString("0.###", CultureInfo.InvariantCulture) ?? "N/A";
+    internal const string WorkerCsvHeader =
+        "sample_id,timestamp_utc,worker_id,worker_sample_utc,stale,rooms,members,tick_rate_per_second," +
+        "waiting_actions,gameplay_peak,gameplay_rejected_total,tick_interval_p95_ms,tick_interval_p99_ms,tick_intervals_ms";
 
-    internal static string FormatConsole(ServerMetricsSnapshot s, long dropped, string? csvError = null)
-    {
-        var p = s.Process;
-        var r = s.Network?.Rates;
-        string roomList = string.Join(" | ", s.Rooms.Take(ConsoleRoomLimit).Select(room =>
-            $"phòng {room.Id} {room.Phase} members={room.Members} active={room.ActivePlayers} alive={room.AlivePlayers}"));
-        return $"[METRICS] sample={s.SampleId} utc={s.TimestampUtc.ToUniversalTime():O} " +
-            $"connections={s.ConnectedClients} ready={s.ReadyClients} members={s.RoomMembers} " +
-            $"participants={s.RoundParticipants} active={s.ActivePlayers} alive={s.AlivePlayers} " +
-            $"rooms={s.RoomCount} waiting/playing/finished={s.WaitingRooms}/{s.PlayingRooms}/{s.FinishedRooms} " +
-            $"queue={s.WaitingActions} tick/s={Number(s.TickRate)} interval_ms={Number(s.TickIntervalMs.Average)} " +
-            $"gameplay_ms={Number(s.GameplayWorkMs.Average)} non_sleep_wall_ms={Number(s.TickNonSleepWallMs.Average)} " +
-            $"cpu_percent_total={Number(p?.CpuPercent)} ram_MiB={Number(p?.WorkingSetBytes / 1048576.0)} " +
-            $"tcp_rx/tx_Bps={Number(r?.TcpReceivedBytesPerSecond)}/{Number(r?.TcpCompletedWriteBytesPerSecond)} " +
-            $"udp_rx/tx_Bps={Number(r?.UdpReceivedBytesPerSecond)}/{Number(r?.UdpCompletedSendBytesPerSecond)} " +
-            $"dropped={dropped} rooms_hidden={Math.Max(0, s.RoomCount - ConsoleRoomLimit)} " +
-            $"process_error={p?.Error ?? "none"} csv_error={csvError ?? "none"}" +
-            (roomList.Length == 0 ? "" : $" | {roomList}");
-    }
+    internal static string FormatWorkerCsv(ServerMetricsSnapshot s, WorkerMetrics w) =>
+        CsvRow(s.SampleId, s.TimestampUtc, w.Id, w.SampleUtc, w.Stale, w.Rooms, w.Members, w.TickRate,
+            w.WaitingActions, w.GameplayPeak, w.GameplayRejected, w.Timing?.P95Ms, w.Timing?.P99Ms, Intervals(w.Timing));
+
+    private static string? Intervals(TickWindow? timing) => timing == null ? null :
+        string.Join("|", timing.IntervalsMs.Select(ms => ms.ToString("F4", CultureInfo.InvariantCulture)));
 
     internal const string RoomCsvHeader =
         "sample_id,timestamp_utc,room_id,phase,members,ready_clients,round_participants,active_players,alive_players,round_id";
@@ -222,14 +199,13 @@ internal sealed class MetricsExporter
         "working_set_bytes,process_query_ms,process_sample_age_ms,process_error," +
         "tcp_received_bytes,tcp_completed_write_bytes,tcp_send_errors,udp_received_bytes,udp_completed_send_bytes,udp_send_errors," +
         "network_interval_seconds,tcp_received_bytes_per_second,tcp_completed_write_bytes_per_second," +
-        "udp_received_bytes_per_second,udp_completed_send_bytes_per_second,dropped_snapshots,console_error,csv_error," +
+        "udp_received_bytes_per_second,udp_completed_send_bytes_per_second,dropped_snapshots," +
         "tcp_queue_depth,tcp_queue_high_water,tcp_in_flight,heartbeat_rtt_samples,heartbeat_rtt_total_ms," +
         "private_bytes,managed_bytes,gc_gen0,gc_gen1,gc_gen2,threads,handles,requested_sleep_avg_ms," +
         "sleep_overshoot_avg_ms,deadline_lateness_avg_ms,work_overruns,interval_overruns,tick_intervals_ms," +
         string.Join(",", EventMetrics.Names);
 
-    internal static string FormatServerCsv(ServerMetricsSnapshot s, long dropped,
-        string? consoleError = null, string? csvError = null)
+    internal static string FormatServerCsv(ServerMetricsSnapshot s, long dropped)
     {
         var p = s.Process;
         var n = s.Network?.Totals;
@@ -248,12 +224,12 @@ internal sealed class MetricsExporter
             n?.TcpReceivedBytes, n?.TcpCompletedWriteBytes, n?.TcpSendErrors,
             n?.UdpReceivedBytes, n?.UdpCompletedSendBytes, n?.UdpSendErrors,
             s.Network?.IntervalSeconds, r?.TcpReceivedBytesPerSecond, r?.TcpCompletedWriteBytesPerSecond,
-            r?.UdpReceivedBytesPerSecond, r?.UdpCompletedSendBytesPerSecond, dropped, consoleError, csvError,
+            r?.UdpReceivedBytesPerSecond, r?.UdpCompletedSendBytesPerSecond, dropped,
             s.Transport?.Pending, s.Transport?.HighWater, s.Transport?.InFlight, s.Transport?.HeartbeatSamples, s.Transport?.HeartbeatTotalMs,
             p?.Resources?.PrivateBytes, p?.Resources?.ManagedBytes, p?.Resources?.Gen0, p?.Resources?.Gen1, p?.Resources?.Gen2,
             p?.Resources?.Threads, p?.Resources?.Handles, s.Timing?.RequestedSleepAvgMs, s.Timing?.SleepOvershootAvgMs,
             s.Timing?.DeadlineLatenessAvgMs, s.Timing?.WorkOverruns, s.Timing?.IntervalOverruns,
-            s.Timing == null ? null : string.Join("|", s.Timing.IntervalsMs.Select(ms => ms.ToString("F4", CultureInfo.InvariantCulture)))) +
+            Intervals(s.Timing)) +
             "," + string.Join(",", EventMetrics.Names.Select(name => s.Events?.GetValueOrDefault(name.ToString()).ToString(CultureInfo.InvariantCulture)));
     }
 

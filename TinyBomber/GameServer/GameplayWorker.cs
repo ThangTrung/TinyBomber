@@ -11,8 +11,8 @@ internal sealed class GameplayWorker(int id)
     private readonly ThreadManager actions = new();
     private readonly ServerMetrics metrics = new(Stopwatch.GetTimestamp());
     private long requestedWindow;
+    private int snapshotErrorReported;
     internal long PublishedWindow => Latest?.SampleId ?? 0;
-    internal string? CaptureError => metrics.CaptureError;
     internal void RequestSnapshot(long window) => Volatile.Write(ref requestedWindow, window);
 
     private Thread? thread;
@@ -71,7 +71,8 @@ internal sealed class GameplayWorker(int id)
         running = false;
         if (thread != null && !thread.Join(TimeSpan.FromSeconds(5)))
             throw new TimeoutException($"Worker {id} did not stop. Waiting actions: {actions.GetWaitingActionCount()}.");
-        Console.WriteLine($"[WORKER_STOP] id={Id} peak={actions.GameplayPeak} rejected={actions.GameplayRejected}");
+        if (actions.GameplayRejected > 0)
+            Console.WriteLine($"[WORKER_STOP] id={Id} peak={actions.GameplayPeak} rejected={actions.GameplayRejected}");
     }
 
     private void Run()
@@ -94,9 +95,15 @@ internal sealed class GameplayWorker(int id)
                 {
                     var samples = rooms.Values.Select(RoomMetrics.Capture);
                     metrics.Publish(captureAt, DateTimeOffset.UtcNow, 0, 0, samples, actions.GetWaitingActionCount(),
-                        captureAt, null, workerWindow: request);
+                        captureAt, null, workerWindow: request, gameplayPeak: actions.GameplayPeak,
+                        gameplayRejected: actions.GameplayRejected);
+                    snapshotErrorReported = 0;
                 }
-                catch (Exception error) { metrics.RecordCaptureFailure(error); }
+                catch (Exception error)
+                {
+                    if (snapshotErrorReported++ == 0)
+                        Console.Error.WriteLine($"[METRICS] Worker {id}: {error.Message}");
+                }
             }
             metrics.EndGameplay(TickPacer.WaitUntil(deadline, batch), workMs);
             deadline = TickPacer.Next(deadline, Stopwatch.GetTimestamp());

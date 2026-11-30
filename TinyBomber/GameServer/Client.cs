@@ -21,7 +21,7 @@ namespace GameServer
         {
             id = _clientId;
             tcp = new TCP(id);
-            udp = new UDP(id);
+            udp = new UDP();
         }
 
         public class TCP
@@ -32,6 +32,7 @@ namespace GameServer
             public TcpClient socket = null!;
             private readonly int id;
             private static long nextConnection;
+            private static long lastWriteWarning, lastReadWarning;
             private readonly long connectionId = Interlocked.Increment(ref nextConnection);
             private long? handshakeDeadline;
             private NetworkStream stream = null!;
@@ -55,8 +56,6 @@ namespace GameServer
             internal GameplayWorker? PendingOwner;
 
             // The coordinator grants a session before publishing its gameplay route.
-            internal volatile int AcceptedProtocolVersion;
-            internal bool UsesMovementOrdering => AcceptedProtocolVersion == ProtocolV5.Version;
             // Stable throughout membership, including worker cleanup.
             internal volatile byte[]? SessionToken;
             private long? lastHeartbeatProof;
@@ -64,6 +63,7 @@ namespace GameServer
             private long? challengeStarted;
             private long rttSamples;
             private double rttTotalMs;
+            internal HeartbeatRtt? LatestRtt { get; private set; }
 
             internal TransportSample ReadTransport()
             {
@@ -147,8 +147,10 @@ namespace GameServer
                 if (pendingChallenge != sequence || HeartbeatHasExpired(now)) return;
                 if (challengeStarted is long started)
                 {
+                    var rtt = new HeartbeatRtt(now, Stopwatch.GetElapsedTime(started, now).TotalMilliseconds);
+                    LatestRtt = rtt;
                     rttSamples++;
-                    rttTotalMs += Stopwatch.GetElapsedTime(started, now).TotalMilliseconds;
+                    rttTotalMs += rtt.Milliseconds;
                 }
                 challengeStarted = null;
                 pendingChallenge = null;
@@ -222,7 +224,8 @@ namespace GameServer
                             bool wrapperClosed = closed;
                             bool localClose = wrapperClosed && (error is ObjectDisposedException || socketError is
                                 SocketError.OperationAborted or SocketError.Interrupted or SocketError.NotSocket);
-                            Console.WriteLine($"[TCP_WRITE_ERROR] utc={DateTimeOffset.UtcNow:O} slot={id} connection={connectionId} " +
+                            if (Server.BenchmarkMetricsEnabled || Server.ShouldLog(ref lastWriteWarning))
+                                Console.Error.WriteLine($"[TCP_WRITE_ERROR] utc={DateTimeOffset.UtcNow:O} slot={id} connection={connectionId} " +
                                 $"type={error.GetType().Name} socket={socketError?.ToString() ?? "unknown"} closed={wrapperClosed} " +
                                 $"current={context.Current} stopping={context.Stopping} pending={pending} in_flight=1 " +
                                 $"frame={write.Kind} bytes={write.Frame.Length} " +
@@ -283,7 +286,7 @@ namespace GameServer
                         throw new InvalidDataException($"Legacy v1 handshake packet on a v{ProtocolV5.Version} server.");
                     if (packetId == (int)ClientPackets.playerMovementV4)
                     {
-                        if (!UsesMovementOrdering) return Task.CompletedTask;
+                        if (SessionToken == null) return Task.CompletedTask;
                         var move = ProtocolV4.ReadTcpPlayerMovement(_packet);
                         EventMetrics.Record(ServerEvent.MoveTcp);
                         EnqueueGameplay(slot => ServerHandle.PlayerMovement(slot, move.RoomId, move.RoundId,
@@ -297,14 +300,6 @@ namespace GameServer
                         int roomId = _packet.ReadInt();
                         int roundId = _packet.ReadInt();
                         EnqueueGameplay(slot => slot.Room?.PlaceBomb(slot, roomId, roundId));
-                    }
-                    else if (packetId == (int)ClientPackets.playerMovement && !UsesMovementOrdering)
-                    {
-                        int roomId = _packet.ReadInt();
-                        int roundId = _packet.ReadInt();
-                        float _x = _packet.ReadFloat();
-                        float _y = _packet.ReadFloat();
-                        EnqueueGameplay(slot => ServerHandle.PlayerMovement(slot, roomId, roundId, _x, _y));
                     }
                     else if (packetId == (int)ClientPackets.requestStart)
                     {
@@ -410,7 +405,8 @@ namespace GameServer
                 catch (Exception _ex)
                 {
                     if (closed) return;
-                    Console.WriteLine($"Loi nhan du lieu tu ID {id}: {_ex}");
+                    if (Server.ShouldLog(ref lastReadWarning))
+                        Console.Error.WriteLine($"[TCP_READ_ERROR] slot={id}: {_ex.Message}");
                     Server.QueueDisconnect(id, this);
                 }
             }
@@ -419,18 +415,10 @@ namespace GameServer
         {
             public volatile IPEndPoint? endPoint;
             internal byte[]? ProbeNonce { get; private set; }
-            private readonly int id;
-
-            public UDP(int _id)
-            {
-                id = _id;
-            }
-
             public void Connect(IPEndPoint _endPoint)
             {
                 ProbeNonce = ProtocolV2.NewProbeNonce();
                 endPoint = _endPoint;
-                Console.WriteLine($"[UDP] Client {id} UDP endpoint discovered: {endPoint}");
             }
 
             public void SendData(Packet _packet)

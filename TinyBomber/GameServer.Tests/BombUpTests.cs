@@ -136,7 +136,6 @@ public sealed class BombUpTests
         var target = GameLogic.GridToWorld(5, 5);
         player.x = target.x - 0.51f;
         player.y = target.y;
-        low.tcp.AcceptedProtocolVersion = ProtocolV5.Version;
         low.tcp.SessionToken = ProtocolV2.NewSessionToken();
         room.BombUps.Add((5, 5));
         float x = player.x + 0.05f;
@@ -180,7 +179,6 @@ public sealed class BombUpTests
     {
         Put(low, 4, 4);
         room.BombUps.Add((5, 4));
-        low.tcp.AcceptedProtocolVersion = ProtocolV5.Version;
         low.tcp.SessionToken = ProtocolV2.NewSessionToken();
         var (x, y) = GameLogic.GridToWorld(5, 4);
         for (int attempt = 0; attempt < 2; attempt++)

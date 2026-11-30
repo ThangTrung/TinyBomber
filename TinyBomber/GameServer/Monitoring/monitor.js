@@ -1,163 +1,165 @@
 "use strict";
-const el = id => document.getElementById(id);
-const text = (id, value) => { el(id).textContent = value ?? "—"; };
-const fmt = (value, digits = 0) => Number.isFinite(value)
-    ? value.toLocaleString("vi-VN", { maximumFractionDigits: digits }) : "—";
-const clock = ms => new Date(ms).toLocaleTimeString("vi-VN", { hour12: false });
-const scaled = (value, base) => Number.isFinite(value) ? value / base : null;
-const historyLimit = 120;
-let runId = null, latest = null, lastNewSample = 0;
-const history = [];
-function status(state, label) {
-    el("status").dataset.state = state;
-    text("status", label);
+
+const element = id => document.getElementById(id);
+const labels = {
+  starting: "Đang khởi động", running: "Đang chạy", partial: "Thiếu mẫu Worker",
+  stale: "Dữ liệu cũ", offline: "Mất kết nối",
+  Waiting: "Chờ", Playing: "Đang chơi", Finished: "Đã kết thúc"
+};
+const number = (value, digits = 0) => Number.isFinite(value)
+  ? value.toLocaleString("vi-VN", { maximumFractionDigits: digits }) : "N/A";
+const metric = (value, unit, digits = 1) => Number.isFinite(value) ? number(value, digits) + " " + unit : "N/A";
+const rate = value => metric(value / 1024, "KiB/s");
+const set = (id, value) => { element(id).textContent = value; };
+let rooms = [];
+let last = null;
+let runId;
+let sampleUtc;
+let points = [];
+
+function uptime(seconds) {
+  if (!Number.isFinite(seconds)) return "N/A";
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const rest = Math.floor(seconds) % 60;
+  return [hours, minutes, rest].map(value => String(value).padStart(2, "0")).join(":");
 }
-function note(stamp, message) {
-    const li = document.createElement("li"), time = document.createElement("time");
-    time.textContent = clock(stamp);
-    li.append(time, document.createTextNode(message));
-    const list = el("changes");
-    list.prepend(li);
-    while (list.children.length > 20) list.lastElementChild.remove();
+
+function populate(id, rows, columns, empty) {
+  const body = element(id);
+  if (!rows.length) {
+    const cell = document.createElement("td");
+    cell.colSpan = columns;
+    cell.textContent = empty;
+    const row = document.createElement("tr");
+    row.append(cell);
+    body.replaceChildren(row);
+    return;
+  }
+  body.replaceChildren(...rows.map(({ values, state }) => {
+    const row = document.createElement("tr");
+    for (const value of values) row.insertCell().textContent = value;
+    const tag = document.createElement("span");
+    tag.className = "pill";
+    tag.dataset.state = state;
+    tag.textContent = labels[state] ?? state;
+    row.insertCell().append(tag);
+    return row;
+  }));
 }
-function observed(oldSample, sample) {
-    if (!oldSample) return;
-    const oldRooms = new Map(oldSample.rooms.map(r => [r.id, r]));
-    for (const room of sample.rooms) {
-        const old = oldRooms.get(room.id);
-        if (!old || old.phase !== room.phase || old.roundId !== room.roundId)
-            note(sample.sampleUtc, "Room " + room.id + " · " + room.phase + " · round " + room.roundId);
-        oldRooms.delete(room.id);
-    }
-    for (const id of oldRooms.keys()) note(sample.sampleUtc, "Room " + id + " đã đóng");
-    if (oldSample.metrics.connectedClients !== sample.metrics.connectedClients)
-        note(sample.sampleUtc, "Client kết nối: " + sample.metrics.connectedClients);
-    if (oldSample.metrics.totals?.tcpSendErrors !== sample.metrics.totals?.tcpSendErrors)
-        note(sample.sampleUtc, "Tổng lỗi TCP write: " + fmt(sample.metrics.totals?.tcpSendErrors));
+
+function renderRooms() {
+  const query = element("room-filter").value.trim();
+  const filtered = rooms.filter(room => String(room.id).includes(query));
+  populate("room-rows", filtered.map(room => ({
+    values: [room.id, room.members, room.alivePlayers], state: room.phase
+  })), 4, !last?.rooms ? "Dữ liệu phòng chưa có" : query ? "Không tìm thấy phòng" : "Chưa có phòng");
 }
-function renderRooms(rooms, id) {
-    const body = el("rooms");
-    body.replaceChildren();
-    for (const room of rooms ?? []) {
-        const row = document.createElement("tr");
-        for (const value of [room.id, room.roundId, room.phase, room.members, room.readyClients, room.activePlayers, room.alivePlayers]) {
-            const cell = document.createElement("td");
-            cell.textContent = value ?? "—";
-            if (value === "Playing") cell.className = "phase";
-            row.append(cell);
-        }
-        body.append(row);
+
+function chart() {
+  const canvas = element("traffic");
+  const { width, height } = canvas.getBoundingClientRect();
+  if (!width || !height) return;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = width * dpr;
+  canvas.height = height * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  const left = 65, right = width - 20, top = 14, bottom = height - 28;
+  const end = Date.now();
+  const from = end - 60000;
+  points = points.filter(point => point.time >= from);
+  const max = Math.max(1024, ...points.flatMap(p => [p.rx ?? 0, p.tx ?? 0]));
+  const scale = Math.pow(10, Math.floor(Math.log10(max / 1024))) * 1024;
+  const ceiling = Math.ceil(max / scale) * scale;
+  const x = time => left + Math.min(1, (time - from) / 60000) * (right - left);
+  const y = value => bottom - value / ceiling * (bottom - top);
+  ctx.font = "11px system-ui";
+  ctx.fillStyle = "#506278";
+  ctx.strokeStyle = "#dce5ee";
+  for (let i = 0; i <= 4; i++) {
+    const value = ceiling * i / 4;
+    ctx.beginPath();
+    ctx.moveTo(left, y(value)); ctx.lineTo(right, y(value)); ctx.stroke();
+    ctx.fillText(number(value / 1024, 2), 14, y(value) + 4);
+  }
+  ctx.fillText("KiB/s", 14, height - 8);
+  ctx.fillText("−60 s", left, height - 8);
+  ctx.textAlign = "right";
+  ctx.fillText("Hiện tại", right, height - 8);
+  for (const [key, color] of [["rx", "#315bc9"], ["tx", "#0e7d76"]]) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    let previous = null;
+    for (const p of points) {
+      if (!Number.isFinite(p[key])) { previous = null; continue; }
+      if (previous === null || p.time - previous > 3500) ctx.moveTo(x(p.time), y(p[key]));
+      else ctx.lineTo(x(p.time), y(p[key]));
+      previous = p.time;
     }
-    el("empty").hidden = !!rooms?.length;
-    text("empty", rooms ? "Hiện chưa có phòng." : "Đang chờ snapshot đầu tiên.");
-    text("roomSample", id == null ? "—" : "Mẫu #" + id);
+    ctx.stroke();
+  }
 }
-function diagnostics(m, d) {
-    const values = [
-        ["Action chờ", m?.waitingActions], ["Batch lớn nhất", m?.largestActionBatch],
-        ["TCP FIFO chờ", m?.transport?.pending], ["TCP enqueue peak¹", m?.transport?.highWater],
-        ["TCP write in-flight", m?.transport?.inFlight], ["Threads", m?.resources?.threads],
-        ["TCP frames RX / TX", fmt(m?.events?.TcpFrameReceived) + " / " + fmt(m?.events?.TcpFrameWritten)],
-        ["UDP datagrams RX / TX", fmt(m?.events?.UdpDatagramReceived) + " / " + fmt(m?.events?.UdpDatagramSent)],
-        ["Lỗi gửi TCP / UDP", fmt(m?.totals?.tcpSendErrors) + " / " + fmt(m?.totals?.udpSendErrors)],
-        ["Decode lỗi TCP / UDP", fmt(m?.events?.TcpMalformed) + " / " + fmt(m?.events?.UdpMalformed)],
-        ["CSV · mẫu cuối", d?.lastCsvSampleId], ["Exporter bỏ mẫu", d?.droppedSnapshots],
-        ["CSV", d?.csvFailed ? "Lỗi ghi" : d?.lastCsvSampleId > 0 ? "Đang ghi" : "Đang chờ"],
-        ["Capture", d?.captureFailed ? "Có lỗi" : m ? "Có mẫu" : "Đang chờ"]
-    ];
-    const fragment = document.createDocumentFragment();
-    for (const [name, value] of values) {
-        const div = document.createElement("div"), term = document.createElement("dt"), definition = document.createElement("dd");
-        term.textContent = name.replace("¹", "");
-        if (name.endsWith("¹")) term.title = "High-water lớn nhất của các TCP wrapper hiện tại";
-        definition.textContent = value ?? "—";
-        div.append(term, definition);
-        fragment.append(div);
-    }
-    el("diagnostics").replaceChildren(fragment);
+
+function render(data) {
+  last = data;
+  const m = data?.metrics;
+  const state = data?.state ?? "offline";
+  element("status").dataset.state = state;
+  set("status", labels[state]);
+  set("uptime", "Uptime · " + uptime(data?.uptimeSeconds));
+  const notice = element("notice");
+  notice.hidden = !["partial", "stale", "offline"].includes(state);
+  notice.textContent = {
+    partial: "Số phòng và người chơi chỉ tính Worker có mẫu hiện hành. Xem bảng Worker để biết Worker nào thiếu mẫu.",
+    stale: "Máy chủ chưa công bố snapshot mới trong 3 giây.",
+    offline: "Dashboard chưa kết nối được với máy chủ."
+  }[state] ?? "";
+  set("connections", number(m?.connectedClients) + " / " + number(data?.maxConnections));
+  set("rooms-total", number(m?.roomCount));
+  set("playing", number(m?.playingRooms) + " đang diễn ra");
+  set("players", number(m?.activePlayers));
+  set("alive", number(m?.alivePlayers) + " còn sống");
+  set("ping", metric(m?.pingMs, "ms"));
+  set("tick", metric(m?.tickRate, "Hz"));
+  set("rx", rate(m?.receiveBytesPerSecond ?? NaN));
+  set("tx", rate(m?.sendBytesPerSecond ?? NaN));
+  set("cpu", metric(m?.cpuPercent, "%"));
+  set("ram", metric(m?.workingSetBytes / 1048576, "MiB"));
+  const cpuBar = element("cpu-bar");
+  cpuBar.hidden = !Number.isFinite(m?.cpuPercent);
+  if (!cpuBar.hidden) cpuBar.value = m.cpuPercent;
+
+  if (data && data.runId !== runId) {
+    runId = data.runId;
+    sampleUtc = undefined;
+    points = [];
+  }
+  if (m && data.sampleUtc !== sampleUtc) {
+    sampleUtc = data.sampleUtc;
+    points.push({ time: Date.now(), rx: m.receiveBytesPerSecond, tx: m.sendBytesPerSecond });
+  }
+  chart();
+  populate("worker-rows", (data?.workers ?? []).map(w => ({
+    values: [w.id, number(w.rooms), number(w.members), metric(w.tickRate, "Hz")], state: w.state
+  })), 5, "Dữ liệu Worker chưa có");
+  rooms = [...(data?.rooms ?? [])].sort((a, b) => a.id - b.id);
+  renderRooms();
 }
-function cards(m) {
-    for (const [id, value] of Object.entries({ connected: m?.connectedClients, ready: m?.readyClients,
-        roomCount: m?.roomCount, playing: m?.playingRooms, active: m?.activePlayers, alive: m?.alivePlayers,
-        hz: fmt(m?.tickRate, 2), rtt: fmt(m?.transport?.heartbeatMeanMs, 1), rttN: m?.transport?.heartbeatSamples,
-        cpuNow: fmt(m?.cpuPercent, 2), ramNow: fmt(scaled(m?.workingSetBytes, 1048576), 1) })) text(id, value);
-}
-const charts = [
-    ["tickChart", [["intervalMs", "#74e6b4"]], 33.333],
-    ["netChart", [["tcpRx", "#69b5ff"], ["tcpTx", "#69b5ff", true], ["udpRx", "#ffb477"], ["udpTx", "#ffb477", true]]],
-    ["cpuChart", [["cpu", "#bba5ff"]]], ["ramChart", [["ram", "#73dfe9"]]]
-];
-function draw([id, series, reference]) {
-    const canvas = el(id), ctx = canvas.getContext("2d");
-    const w = canvas.clientWidth, h = canvas.clientHeight, dpi = window.devicePixelRatio || 1;
-    if (!w || !h) return;
-    if (canvas.width !== Math.round(w*dpi) || canvas.height !== Math.round(h*dpi)) {
-        canvas.width = Math.round(w*dpi); canvas.height = Math.round(h*dpi);
-    }
-    ctx.setTransform(dpi,0,0,dpi,0,0);
-    ctx.clearRect(0,0,w,h);
-    const top=9, bottom=h-21, left=38, right=w-6;
-    const ceiling=Math.max(1,reference || 0,...history.flatMap(p => series.map(([key]) => p[key] || 0)))*1.08;
-    const y = value => bottom - (bottom-top)*value/ceiling;
-    ctx.font="10px Segoe UI, sans-serif"; ctx.textAlign="right"; ctx.fillStyle="#a2b2c5";
-    for (const f of [0,.5,1]) {
-        const py=y(f*ceiling); ctx.fillText(fmt(f*ceiling,ceiling<10?1:0),left-5,py+3);
-        ctx.beginPath();ctx.strokeStyle="#2b3848";ctx.lineWidth=1;ctx.setLineDash([]);ctx.moveTo(left,py);ctx.lineTo(right,py);ctx.stroke();
-    }
-    if (reference) {
-        ctx.beginPath();ctx.strokeStyle="#a2b2c5";ctx.setLineDash([3,4]);ctx.moveTo(left,y(reference));ctx.lineTo(right,y(reference));ctx.stroke();
-    }
-    if (!history.length) return;
-    const first=history[0].t, last=history[history.length-1].t;
-    const x = t => left+(t-first)*(right-left)/Math.max(1000,last-first);
-    for (const [key,color,dash] of series) {
-        ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=1.8;ctx.setLineDash(dash?[5,3]:[]);
-        let previous;
-        for (const p of history) {
-            if (!Number.isFinite(p[key])) { previous=null;continue; }
-            if (!previous || p.id!==previous.id+1 || p.t-previous.t>3000) ctx.moveTo(x(p.t),y(p[key]));
-            else ctx.lineTo(x(p.t),y(p[key]));
-            previous=p;
-        }
-        ctx.stroke();
-    }
-    ctx.textAlign="left";ctx.fillText(clock(first),left,h-3);
-    if (last>first) {ctx.textAlign="right";ctx.fillText(clock(last),right,h-3);}
-}
-function redraw() { charts.forEach(draw); }
-function apply(sample) {
-    if (runId !== sample.runId) {
-        runId = sample.runId;latest=null;history.length=0;el("changes").replaceChildren();
-        cards(null);renderRooms(null,null);text("lastTime","Chưa có snapshot");text("sample",null);redraw();
-    }
-    const seconds=Math.floor(sample.uptimeSeconds);
-    text("uptime",[Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(n=>String(n).padStart(2,"0")).join(":"));
-    const m=sample.metrics;
-    diagnostics(m,sample.diagnostics);
-    if (!m) {status("starting","Đang khởi động");return;}
-    if (!latest || sample.sampleId>latest.sampleId) {
-        observed(latest,sample);latest=sample;lastNewSample=performance.now();
-        const n=m.network;
-        history.push({ id:sample.sampleId,t:Date.parse(sample.sampleUtc),intervalMs:m.intervalMs,cpu:m.cpuPercent,
-            ram:scaled(m.workingSetBytes,1048576),tcpRx:scaled(n?.tcpReceivedBytesPerSecond,1024),
-            tcpTx:scaled(n?.tcpCompletedWriteBytesPerSecond,1024),udpRx:scaled(n?.udpReceivedBytesPerSecond,1024),
-            udpTx:scaled(n?.udpCompletedSendBytesPerSecond,1024) });
-        if (history.length>historyLimit) history.shift();
-        cards(m);renderRooms(sample.rooms,sample.sampleId);text("sample","#"+sample.sampleId);
-        text("lastTime","Snapshot · "+clock(sample.sampleUtc));redraw();
-    }
-    if (sample.diagnostics?.captureFailed || performance.now()-lastNewSample>3200) status("stale","Mẫu chậm");
-    else status("live","Trực tuyến");
-}
+
 async function poll() {
-    const started=performance.now(), controller=new AbortController();
-    const timer=setTimeout(()=>controller.abort(),2500);
-    try {
-        const response=await fetch("/api/monitor",{cache:"no-store",signal:controller.signal});
-        if (!response.ok) throw Error("HTTP "+response.status);
-        apply(await response.json());
-    } catch { status("disconnected","Mất kết nối"); }
-    finally {clearTimeout(timer);setTimeout(poll,Math.max(0,1000-(performance.now()-started)));}
+  try {
+    const response = await fetch("/api/monitor", { cache: "no-store", signal: AbortSignal.timeout(2500) });
+    if (!response.ok) throw new Error(String(response.status));
+    render(await response.json());
+  } catch {
+    render(null);
+  } finally {
+    setTimeout(poll, 1000);
+  }
 }
-window.addEventListener("resize",redraw);
+
+element("room-filter").addEventListener("input", renderRooms);
+new ResizeObserver(chart).observe(element("traffic"));
 poll();

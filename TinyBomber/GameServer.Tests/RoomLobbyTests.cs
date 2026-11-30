@@ -76,15 +76,16 @@ public sealed class RoomLobbyTests
             Assert.Equal(leftBehind.id, oldRoom.WinnerId);
             Assert.Equal(oldRoundId, newRoom.RoundId);
             Player player = mover.player!;
+            mover.tcp.SessionToken = ProtocolV2.NewSessionToken();
             var initial = (player.x, player.y);
             var (x, y) = (player.x + 0.0625f, player.y);
-            ServerHandle.PlayerMovement(mover, oldRoom.Id, oldRoundId, x, y, now: 0);
+            ServerHandle.PlayerMovement(mover, oldRoom.Id, oldRoundId, x, y, moveSeq: 1, now: 0);
             newRoom.PlaceBomb(mover, oldRoom.Id, oldRoundId);
             Assert.Equal(initial, (player.x, player.y));
             newRoom.UpdateRound(long.MaxValue);
             Assert.True(player.isAlive);
 
-            ServerHandle.PlayerMovement(mover, newRoom.Id, newRoom.RoundId, x, y, now: 0);
+            ServerHandle.PlayerMovement(mover, newRoom.Id, newRoom.RoundId, x, y, moveSeq: 1, now: 0);
             Assert.Equal((x, y), (player.x, player.y));
         }
         finally

@@ -15,7 +15,7 @@ internal sealed class MonitoringDashboard : IAsyncDisposable
     internal string Address => host.Urls.Single();
 
     internal static async Task<MonitoringDashboard?> StartAsync(int port, long serverStarted,
-        Func<ServerMetricsSnapshot?> latest, Func<MetricsExporterStatus?> exporter, Func<bool> captureFailed)
+        int maxConnections, Func<ServerMetricsSnapshot?> latest)
     {
         var builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
         builder.WebHost.UseKestrel(options => options.Listen(IPAddress.Loopback, port));
@@ -30,20 +30,27 @@ internal sealed class MonitoringDashboard : IAsyncDisposable
             app.MapGet("/api/monitor", (HttpContext context) =>
             {
                 var sample = latest();
-                var diagnostics = exporter();
+                long now = Stopwatch.GetTimestamp();
+                bool stale = sample != null && Stopwatch.GetElapsedTime(sample.PublishedAt, now) >= TimeSpan.FromSeconds(3);
                 context.Response.Headers.CacheControl = "no-store";
                 return Results.Json(new
                 {
-                    runId, uptimeSeconds = Stopwatch.GetElapsedTime(serverStarted).TotalSeconds,
-                    state = sample == null ? "starting" : "running", sampleId = sample?.SampleId,
-                    sampleUtc = sample?.TimestampUtc, windowSeconds = sample?.WindowSeconds,
-                    metrics = sample == null ? null : Project(sample),
-                    workers = sample?.Workers,
-                    rooms = sample?.Rooms.Select(room => new { room.Id, room.RoundId, phase = room.Phase.ToString(),
-                        room.Members, room.ReadyClients, room.ActivePlayers, room.AlivePlayers, room.RoundParticipants }),
-                    diagnostics = new { observedUtc = DateTimeOffset.UtcNow, captureFailed = captureFailed(),
-                        droppedSnapshots = diagnostics?.DroppedSnapshots, pendingSnapshots = diagnostics?.PendingSnapshots, lastCsvSampleId = diagnostics?.LastCsvSampleId,
-                        csvFailed = diagnostics?.CsvError != null, consoleFailed = diagnostics?.ConsoleError != null }
+                    runId, maxConnections, uptimeSeconds = Stopwatch.GetElapsedTime(serverStarted, now).TotalSeconds,
+                    state = sample == null ? "starting" : stale ? "stale" :
+                        sample.Workers.Any(worker => worker.Stale) ? "partial" : "running",
+                    sampleUtc = sample?.TimestampUtc,
+                    metrics = sample == null || stale ? null : Project(sample, now),
+                    workers = sample?.Workers.Select(worker => new
+                    {
+                        worker.Id, rooms = stale || worker.Stale ? (int?)null : worker.Rooms,
+                        members = stale || worker.Stale ? (int?)null : worker.Members,
+                        tickRate = stale || worker.Stale ? null : worker.TickRate,
+                        state = stale || worker.Stale ? "stale" : "running"
+                    }),
+                    rooms = stale ? null : sample?.Rooms.Select(room => new
+                    {
+                        room.Id, phase = room.Phase.ToString(), room.Members, room.AlivePlayers
+                    })
                 });
             });
             await app.StartAsync();
@@ -68,15 +75,26 @@ internal sealed class MonitoringDashboard : IAsyncDisposable
         }
     }
 
-    // Only numeric/enum data from the published sample. Process/exporter exception text can contain local paths.
-    private static object Project(ServerMetricsSnapshot s) => new
+    private static object Project(ServerMetricsSnapshot s, long now)
     {
-        s.ConnectedClients, s.ReadyClients, s.RoomCount, s.PlayingRooms, s.ActivePlayers, s.AlivePlayers,
-        s.TickRate, intervalMs = s.TickIntervalMs.Average, gameplayMs = s.GameplayWorkMs.Average,
-        p95Ms = s.Timing?.P95Ms, p99Ms = s.Timing?.P99Ms, s.WaitingActions, s.LargestActionBatch, s.FailedActions,
-        s.SnapshotCaptureMs, s.Transport, resources = s.Process?.Resources,
-        cpuPercent = s.Process?.CpuPercent, workingSetBytes = s.Process?.WorkingSetBytes, network = s.Network?.Rates, totals = s.Network?.Totals, s.Events
-    };
+        bool hasWorkers = s.Workers.Any(w => !w.Stale);
+        var process = s.Process is { } p && Stopwatch.GetElapsedTime(p.Timestamp, now) < TimeSpan.FromSeconds(3) ? p : null;
+        return new
+        {
+            s.ConnectedClients,
+            roomCount = hasWorkers ? s.RoomCount : (int?)null,
+            playingRooms = hasWorkers ? s.PlayingRooms : (int?)null,
+            activePlayers = hasWorkers ? s.ActivePlayers : (int?)null,
+            alivePlayers = hasWorkers ? s.AlivePlayers : (int?)null,
+            s.TickRate,
+            pingMs = s.RecentRtt.Where(rtt => Stopwatch.GetElapsedTime(rtt.Timestamp, now) < TimeSpan.FromSeconds(15))
+                .Select(rtt => (double?)rtt.Milliseconds).Average(),
+            cpuPercent = process?.CpuPercent,
+            workingSetBytes = process?.WorkingSetBytes,
+            receiveBytesPerSecond = s.Network?.Rates.TcpReceivedBytesPerSecond + s.Network?.Rates.UdpReceivedBytesPerSecond,
+            sendBytesPerSecond = s.Network?.Rates.TcpCompletedWriteBytesPerSecond + s.Network?.Rates.UdpCompletedSendBytesPerSecond
+        };
+    }
 
     public async ValueTask DisposeAsync()
     {

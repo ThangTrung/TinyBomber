@@ -162,7 +162,6 @@ public sealed class ProtocolV2SessionTests
                 using Packet hello = await ReadFrameAsync(peer.GetStream(), token);
                 Assert.Equal((ProtocolV5.Version, recipient.id), ProtocolV2.ReadServerHello(hello));
 
-                recipient.tcp.AcceptedProtocolVersion = ProtocolV5.Version;
                 Assert.True(player.TryMarkMovementProcessed(11));
                 player.AcceptMovement(player.x, player.y, 11);
                 ServerSend.BroadcastPlayerPosition(room, player);
