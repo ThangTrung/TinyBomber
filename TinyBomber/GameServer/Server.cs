@@ -133,7 +133,7 @@ namespace GameServer
                 if (receiver != udpSocket || !clients.TryGetValue(slotId, out var current)) return;
                 slot = current;
                 connection = slot.tcp;
-                if (connection.socket == null) return;
+                if (connection.socket == null || connection.Closing || (isRunning && stopping)) return;
                 udp = slot.udp;
             }
             var membership = connection.Membership;
@@ -147,28 +147,44 @@ namespace GameServer
                 {
                     case ClientPackets.udpRegistration:
                         byte[] token = ProtocolV2.ReadUdpRegistration(packet);
+                        if (!ServerHandle.HasToken(connection, token) || Interlocked.Exchange(ref connection.RegistrationPending, 1) != 0) return;
                         Rooms.Control.EnqueueAction(() =>
                         {
-                            if (!connection.Retiring && ServerHandle.RegisterUdp(slot, connection, udp, endpoint, token))
-                                ServerSend.UdpProbe(slot);
+                            try
+                            {
+                                if (!connection.Closing && ServerHandle.RegisterUdp(slot, connection, udp, endpoint, token))
+                                    ServerSend.UdpProbe(slot);
+                            }
+                            finally { Volatile.Write(ref connection.RegistrationPending, 0); }
                         });
                         break;
                     case ClientPackets.udpPlayerMovement when !connection.UsesMovementOrdering:
                         var move = ProtocolV2.ReadUdpPlayerMovement(packet);
+                        if (!ServerHandle.HasToken(connection, move.Token) || !endpoint.Equals(udp.endPoint)) return;
                         connection.EnqueueGameplay(slot, membership, current => ServerHandle.UdpMovement(current, connection, udp,
-                            endpoint, move.Token, move.RoomId, move.RoundId, move.X, move.Y));
+                            endpoint, move.Token, move.RoomId, move.RoundId, move.X, move.Y), udp: true);
                         break;
                     case ClientPackets.udpPlayerMovementV4 when connection.UsesMovementOrdering:
                         var orderedMove = ProtocolV4.ReadUdpPlayerMovement(packet);
                         EventMetrics.Record(ServerEvent.MoveUdp);
+                        if (!ServerHandle.HasToken(connection, orderedMove.Token) || !endpoint.Equals(udp.endPoint)) return;
                         connection.EnqueueGameplay(slot, membership, current => ServerHandle.UdpMovement(current, connection, udp,
                             endpoint, orderedMove.Token, orderedMove.RoomId, orderedMove.RoundId,
-                            orderedMove.X, orderedMove.Y, moveSeq: orderedMove.MoveSeq));
+                            orderedMove.X, orderedMove.Y, moveSeq: orderedMove.MoveSeq), udp: true);
                         break;
                     case ClientPackets.udpHealthProbe:
                         var probe = ProtocolV3.ReadUdpHealthProbe(packet);
-                        Rooms.Control.EnqueueAction(() => ServerHandle.UdpHealthProbe(slot, connection, udp,
-                            endpoint, probe.Token, probe.Sequence));
+                        if (!ServerHandle.HasToken(connection, probe.Token) || !endpoint.Equals(udp.endPoint) ||
+                            Interlocked.Exchange(ref connection.ProbePending, 1) != 0) return;
+                        Rooms.Control.EnqueueAction(() =>
+                        {
+                            try
+                            {
+                                if (!connection.Closing)
+                                    ServerHandle.UdpHealthProbe(slot, connection, udp, endpoint, probe.Token, probe.Sequence);
+                            }
+                            finally { Volatile.Write(ref connection.ProbePending, 0); }
+                        });
                         break;
                 }
             }
@@ -444,26 +460,32 @@ namespace GameServer
             {
                 if (stopping) return;
                 Console.WriteLine($"TCP setup failed for slot {slotId}: {ex.Message}");
-                Rooms.Control.EnqueueAction(() => Disconnect(slotId, connection));
+                QueueDisconnect(slotId, connection);
             }
         }
 
         internal static Task RequestRoomChange(int id, Client.TCP connection, RoomOperation operation, int roomId)
+            => AdmitControl(id, connection, slot => Rooms.ChangeRoom(slot, connection, operation, roomId));
+
+        internal static Task AdmitControl(int id, Client.TCP connection, Func<Client, Task> enqueue)
         {
-            // Serialize admission with shutdown. Every accepted TCP handoff must complete,
-            // including one arriving just as the coordinator prepares its final drain.
             lock (slotLock)
             {
-                if ((stopping && isRunning) || connection.Retiring ||
+                if ((stopping && isRunning) || connection.Closing ||
                     !clients.TryGetValue(id, out var slot) || slot.tcp != connection)
                     return Task.CompletedTask;
-                return Rooms.ChangeRoom(slot, connection, operation, roomId);
+                return enqueue(slot);
             }
         }
 
-        internal static void QueueDisconnect(int id, Client.TCP connection)
+        internal static void QueueDisconnect(int id, Client.TCP connection, string? reason = null)
         {
-            if (!connection.Retiring) Rooms.Control.EnqueueAction(() => Disconnect(id, connection));
+            if (!connection.RequestDisconnectOnce()) return;
+            Rooms.Control.EnqueueAction(() =>
+            {
+                if (reason != null) Console.Error.WriteLine($"[OVERLOAD] slot={id} reason={reason}");
+                Disconnect(id, connection);
+            });
         }
 
         internal static void Disconnect(int id, Client.TCP connection)

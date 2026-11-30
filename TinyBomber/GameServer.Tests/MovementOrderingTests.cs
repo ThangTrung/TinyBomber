@@ -518,6 +518,7 @@ public sealed class MovementOrderingTests
     [InlineData(0)] // Original UDP datagram lost
     [InlineData(1)] // Original UDP arrives before TCP
     [InlineData(2)] // TCP arrives before original UDP
+    [InlineData(3)] // Worker rejects the UDP datagram at capacity
     [Trait("Category", "SocketIntegration")]
     public async Task TailRetryAcceptsOnceAndFinalRefreshReachesPeerThatMissedUdp(int arrivalOrder)
     {
@@ -550,8 +551,24 @@ public sealed class MovementOrderingTests
                 Assert.Equal((ProtocolV5.Version, peer.id), ProtocolV2.ReadServerHello(hello));
             peer.udp.endPoint = (IPEndPoint)udpRecipient.Client.LocalEndPoint!;
 
-            if (arrivalOrder == 1) Move(11, 0.08f, viaUdp: true);
-            Move(11, 0.08f);
+            if (arrivalOrder == 3)
+            {
+                var membership = mover.tcp.Membership!;
+                var queue = membership.Worker.Actions;
+                for (int i = 0; i < ThreadManager.GameplayLimit; i++)
+                    Assert.True(queue.TryEnqueueGameplay(() => { }));
+                mover.tcp.EnqueueGameplay(mover, membership, _ => Move(11, 0.08f, viaUdp: true), udp: true);
+                queue.DrainActions();
+                Assert.Equal((0L, 0L), Watermarks);
+                Assert.False(mover.tcp.Closing);
+                mover.tcp.EnqueueGameplay(mover, membership, _ => Move(11, 0.08f));
+                queue.DrainActions();
+            }
+            else
+            {
+                if (arrivalOrder == 1) Move(11, 0.08f, viaUdp: true);
+                Move(11, 0.08f);
+            }
             if (arrivalOrder == 2) Move(11, 0.08f, viaUdp: true);
             // If a stale datagram were incorrectly applied, the subsequent affordable step would fail.
             Move(11, 0.04f, viaUdp: true);

@@ -1016,6 +1016,7 @@ internal sealed partial class SimulatedClient : IAsyncDisposable
             connected = ready = false;
             ResetMovementOrdering();
         }
+        if (Environment.GetEnvironmentVariable("TB_TRACE_TEARDOWN") == "1") Console.Error.WriteLine($"[PEER_CLOSE] utc={DateTimeOffset.UtcNow:O} slot={id}");
         CloseTransport();
         await Task.WhenAll(receiveTcp, receiveUdp).ConfigureAwait(false);
         await Task.WhenAll(heartbeatMonitor, udpHealthMonitor).ConfigureAwait(false);

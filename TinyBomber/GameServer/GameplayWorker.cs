@@ -71,6 +71,7 @@ internal sealed class GameplayWorker(int id)
         running = false;
         if (thread != null && !thread.Join(TimeSpan.FromSeconds(5)))
             throw new TimeoutException($"Worker {id} did not stop. Waiting actions: {actions.GetWaitingActionCount()}.");
+        Console.WriteLine($"[WORKER_STOP] id={Id} peak={actions.GameplayPeak} rejected={actions.GameplayRejected}");
     }
 
     private void Run()

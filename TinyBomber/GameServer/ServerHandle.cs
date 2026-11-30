@@ -78,7 +78,7 @@ namespace GameServer
             ServerSend.UdpHealthEcho(udp, token, sequence);
         }
 
-        private static bool HasToken(Client.TCP connection, byte[] token) =>
+        internal static bool HasToken(Client.TCP connection, byte[] token) =>
             connection.SessionToken is byte[] expected && CryptographicOperations.FixedTimeEquals(expected, token);
 
         public static void PlayerMovement(Client slot, int roomId, int roundId, float x, float y,

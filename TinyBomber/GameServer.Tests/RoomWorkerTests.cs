@@ -108,11 +108,138 @@ public sealed class RoomWorkerTests
         }
     }
 
+    [Fact]
+    public void FullWorkerKeepsLifecycleFifoAndAllowsDroppedUdpSequenceToRetry()
+    {
+        var coordinator = new RoomCoordinator(2, 200);
+        var worker = coordinator.Workers[0];
+        var slot = new Client(1) { Username = "a", UdpConfirmed = true };
+        var create = coordinator.ChangeRoom(slot, slot.tcp, RoomOperation.Create, 0);
+        coordinator.Control.DrainActions();
+        worker.Actions.DrainActions();
+        coordinator.Control.DrainActions();
+        Assert.True(create.IsCompletedSuccessfully);
+        var route = slot.tcp.Membership!;
+        int applied = 0;
+        for (int i = 0; i < ThreadManager.GameplayLimit; i++)
+            slot.tcp.EnqueueGameplay(slot, route, _ =>
+            {
+                if (applied++ == 0)
+                    slot.tcp.EnqueueGameplay(slot, route, _ => applied = -10000, udp: true);
+            });
+        slot.tcp.EnqueueGameplay(slot, route, _ => applied = -10000, udp: true);
+        Assert.False(slot.tcp.Closing);
+        Assert.True(coordinator.Workers[1].Actions.TryEnqueueGameplay(() => { }));
+        Assert.Equal(1, coordinator.Workers[1].Actions.DrainActions().Succeeded);
+        worker.Actions.DrainActions();
+        Assert.Equal(ThreadManager.GameplayLimit, applied);
+        Assert.Equal(2, worker.Actions.GameplayRejected);
+        slot.tcp.EnqueueGameplay(slot, route, _ => applied++);
+        for (int i = 1; i < ThreadManager.GameplayLimit; i++) worker.Actions.TryEnqueueGameplay(() => { });
+        var leave = coordinator.ChangeRoom(slot, slot.tcp, RoomOperation.Leave, route.RoomId);
+        coordinator.Control.DrainActions();
+        worker.Actions.DrainActions();
+        coordinator.Control.DrainActions();
+        Assert.True(leave.IsCompletedSuccessfully);
+        Assert.Null(slot.Room);
+        Assert.Equal(ThreadManager.GameplayLimit + 1, applied);
+        Assert.Equal(ThreadManager.GameplayLimit, worker.Actions.GameplayPeak);
+    }
+
+    [Fact]
+    public async Task ReliableOverloadRetiresOneSessionAndShutdownWaitsForFullOwner()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var resume = new ManualResetEventSlim();
+        var token = timeout.Token;
+        var ports = Server.Start(1, IPAddress.Loopback, 0, 0, 2);
+        var workers = Server.Rooms.Workers;
+        Task? shutdown = null;
+        try
+        {
+            using var peer = await Peer.OpenAsync(ports.TcpPort, token);
+            await peer.CompleteHandshakeAsync(ports.UdpPort, token);
+            await peer.SendAsync(ClientPackets.createRoom, token);
+            using var room = await peer.ReadAsync(ServerPackets.roomChanged, token);
+            int id = room.ReadInt();
+            var slot = Server.clients[peer.SlotId];
+            var old = slot.tcp;
+            var owner = old.Membership!.Worker;
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Assert.True(owner.Actions.TryEnqueueGameplay(() =>
+            {
+                entered.SetResult();
+                resume.Wait(token);
+            }));
+            await entered.Task.WaitAsync(token);
+            for (int i = 1; i < ThreadManager.GameplayLimit; i++)
+                Assert.True(owner.Actions.TryEnqueueGameplay(() => { }));
+
+            var advanced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            workers.Single(w => w != owner).Actions.EnqueueAction(() => advanced.SetResult());
+            await advanced.Task.WaitAsync(token);
+            await peer.SendAsync(ClientPackets.requestStart, token, p => { p.Write(id); p.Write(0); });
+            while (!old.Retiring) await Task.Delay(5, token);
+            Assert.Same(old, slot.tcp);
+            Assert.NotNull(old.Membership);
+            shutdown = Task.Run(Server.Shutdown);
+            while (!Server.WriteContext(slot.id, old).Stopping) await Task.Delay(5, token);
+            Assert.False(shutdown.IsCompleted);
+            resume.Set();
+            await shutdown.WaitAsync(token);
+            Assert.NotSame(old, slot.tcp);
+            Assert.Null(slot.player);
+            Assert.Null(slot.Room);
+            Assert.Null(old.Membership);
+            Assert.Null(Server.Rooms.OwnerOf(id));
+            Assert.All(workers, w => Assert.False(w.IsAlive));
+            Assert.Equal(1, owner.Actions.GameplayRejected);
+        }
+        finally
+        {
+            resume.Set();
+            if (shutdown == null) Server.Shutdown();
+            else await shutdown;
+        }
+    }
+
     private static byte[] JoinAndStart(int id)
     {
         var join = HandshakeDeadlineTests.ClientFrame(ClientPackets.joinRoom, p => p.Write(id));
         var start = HandshakeDeadlineTests.ClientFrame(ClientPackets.requestStart, p => { p.Write(id); p.Write(0); });
         return join.Concat(start).ToArray();
+    }
+
+    [Fact]
+    public async Task ConcurrentJoinsToOneRoomRespectCapacityAndMembership()
+    {
+        var rooms = new RoomCoordinator(2, 200);
+        var owner = rooms.Workers[0];
+        void Pump()
+        {
+            rooms.Control.DrainActions();
+            owner.Actions.DrainActions();
+            rooms.Control.DrainActions();
+        }
+        var host = new Client(1) { Username = "host", UdpConfirmed = true };
+        var create = rooms.ChangeRoom(host, host.tcp, RoomOperation.Create, 0);
+        Pump();
+        await create;
+        var room = host.Room!;
+        var guests = Enumerable.Range(2, 2 * Constants.MAX_PLAYERS)
+            .Select(id => new Client(id) { Username = $"guest{id}", UdpConfirmed = true }).ToArray();
+        // Submit all handoffs before the owner makes any admission decision.
+        var joins = guests.Select(guest => rooms.ChangeRoom(guest, guest.tcp, RoomOperation.Join, room.Id)).ToArray();
+        Pump();
+        Assert.All(joins, join => Assert.True(join.IsCompletedSuccessfully));
+        Assert.Equal(Constants.MAX_PLAYERS, room.Members.Count);
+        Assert.Contains(host, room.Members);
+        foreach (var slot in guests)
+        {
+            Assert.Equal(room.Members.Contains(slot), slot.Room == room);
+            Assert.Equal(slot.Room?.Id, slot.tcp.Membership?.RoomId);
+            Assert.Null(slot.tcp.PendingOwner);
+        }
     }
 
     [Fact]

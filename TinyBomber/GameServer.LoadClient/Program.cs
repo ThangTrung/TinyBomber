@@ -97,7 +97,7 @@ internal static class Program
             RequireHealthy(clients, errors, rounds);
 
             if (gameplay)
-                await SetUpRoomsAsync(clients, rounds, active, errors, stop);
+                await SetUpRoomsAsync(clients, rounds, active, options.BurstSetup, errors, stop);
             RequireHealthy(clients, errors, rounds);
             Console.Error.WriteLine($"Warm-up {options.WarmupSeconds}s, đo {options.Seconds}s. Phòng đang chơi: {rounds.Values.Select(state => state.RoomId).Distinct().Count()}.");
 
@@ -157,6 +157,7 @@ internal static class Program
             completed = true;
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (OperationCanceledException ex) { errors.Add(ErrorKind.Timeout, ex.Message); }
         catch (TimeoutException ex) { errors.Add(ErrorKind.Timeout, ex.Message); }
         catch (SocketException ex) { errors.Add(ErrorKind.Connection, ex.Message); }
         catch (Exception ex)
@@ -171,7 +172,34 @@ internal static class Program
             var reports = clients.Select((_, i) => new
                 { ClientId = states[i].Id, states[i].RoomId, states[i].RoundId, counts[i].FirstMatch })
                 .Where(report => report.FirstMatch != null).Take(8).ToArray();
-            await Task.WhenAll(clients.Select(client => client.DisposeAsync().AsTask()));
+            int disposed = 0;
+            try
+            {
+                if (completed && options.Teardown != "together")
+                {
+                    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+                    if (options.Teardown == "single")
+                    {
+                        await clients[0].DisposeAsync();
+                        disposed++;
+                        var survivors = clients.Where((_, i) => i > 0 && states[i].RoomId == states[0].RoomId).ToArray();
+                        await WaitForAsync(() => survivors.All(c => c.ReadState().ReadyInRoom == survivors.Length),
+                            errors, deadline.Token);
+                    }
+                    foreach (var client in clients.Skip(disposed))
+                    {
+                        int room = client.ReadState().RoomId;
+                        await client.SendTcpAsync(ClientPackets.leaveRoom, p => p.Write(room), deadline.Token);
+                        await WaitForAsync(() => client.ReadState().RoomId == 0, errors, deadline.Token);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (!stop.IsCancellationRequested)
+            {
+                errors.Add(ErrorKind.Timeout, $"Teardown {options.Teardown} timed out.");
+            }
+            catch (Exception ex) { errors.Add(ErrorKind.Workload, $"Teardown {options.Teardown}: {ex.Message}"); }
+            finally { await Task.WhenAll(clients.Skip(disposed).Select(client => client.DisposeAsync().AsTask())); }
 
             long sent = counts.Sum(count => (long)count.Sent);
             bool success = completed && errors.Total == 0 && !stop.IsCancellationRequested;
@@ -180,6 +208,8 @@ internal static class Program
                 Success = success,
                 Cancelled = stop.IsCancellationRequested,
                 Mode = options.Mode.ToString(),
+                options.BurstSetup,
+                options.Teardown,
                 options.Server,
                 RequestedClients = options.Clients,
                 ConnectedClients = states.Count(state => state.Connected),
@@ -250,57 +280,80 @@ internal static class Program
     }
 
     private static async Task SetUpRoomsAsync(SimulatedClient[] clients,
-        Dictionary<SimulatedClient, ClientState> rounds, bool active, RunErrors errors, CancellationToken stop)
+        Dictionary<SimulatedClient, ClientState> rounds, bool active, bool burst, RunErrors errors, CancellationToken stop)
     {
         int roomCount = (clients.Length + Constants.MAX_PLAYERS - 1) / Constants.MAX_PLAYERS;
+        var groups = new List<SimulatedClient[]>();
         int offset = 0;
         for (int i = 0; i < roomCount; i++)
         {
             int size = clients.Length / roomCount + (i < clients.Length % roomCount ? 1 : 0);
-            var group = clients.AsSpan(offset, size).ToArray();
+            groups.Add(clients.AsSpan(offset, size).ToArray());
             offset += size;
-            using var roomDeadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
-            roomDeadline.CancelAfter(TimeSpan.FromSeconds(12));
-            CancellationToken token = roomDeadline.Token;
-            try
+        }
+
+        if (burst) await SetupWave(groups);
+        else foreach (var group in groups) await SetupWave([group]);
+
+        foreach (var group in groups)
+        {
+            for (int i = 0; i < group.Length; i++)
             {
-                SimulatedClient host = group[0];
-                await host.SendTcpAsync(ClientPackets.createRoom, null, token);
-                await WaitForAsync(() => host.ReadState().RoomId > 0, errors, token);
-                ClientState createdRoom = host.ReadState();
+                var sender = group[i];
+                var state = sender.ReadState();
+                rounds.Add(sender, state);
+                if (active) group[(i + 1) % group.Length].Watch(state.Id, sender.Trace);
+            }
+        }
+        if (rounds.Values.Select(state => state.RoomId).Distinct().Count() != roomCount)
+            throw new InvalidDataException("Duplicate room across groups.");
 
-                await Task.WhenAll(group.Skip(1).Select(client =>
-                    client.SendTcpAsync(ClientPackets.joinRoom, packet => packet.Write(createdRoom.RoomId), token)));
-                await WaitForAsync(() => group.All(client =>
-                {
-                    ClientState state = client.ReadState();
-                    return state.RoomId == createdRoom.RoomId && state.ReadyInRoom == size;
-                }), errors, token);
-
+        async Task SetupWave(List<SimulatedClient[]> wave)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            deadline.CancelAfter(TimeSpan.FromSeconds(12));
+            var token = deadline.Token;
+            long start = Stopwatch.GetTimestamp();
+            await Task.WhenAll(wave.Select(g => g[0].SendTcpAsync(ClientPackets.createRoom, null, token)));
+            await WaitForAsync(() => wave.All(g => g[0].ReadState().RoomId > 0), errors, token);
+            var joins = new List<Task<double>>();
+            long joinStart = Stopwatch.GetTimestamp();
+            foreach (var group in wave)
+                foreach (var member in group.Skip(1))
+                    joins.Add(Join(member, group[0].ReadState().RoomId, group.Length));
+            double launchMs = Stopwatch.GetElapsedTime(joinStart).TotalMilliseconds;
+            var times = await Task.WhenAll(joins);
+            if (burst)
+            {
+                Array.Sort(times);
+                Console.Error.WriteLine($"[BURST] rooms={wave.Count} joins={times.Length} join_launch_ms={launchMs:F2} " +
+                    $"join_p95_ms={times[(int)Math.Ceiling(times.Length * .95)-1]:F2} join_p99_ms={times[(int)Math.Ceiling(times.Length * .99)-1]:F2} " +
+                    $"setup_before_start_ms={Stopwatch.GetElapsedTime(start).TotalMilliseconds:F2}");
+            }
+            await Task.WhenAll(wave.Select(async group =>
+            {
+                var host = group[0];
+                var created = host.ReadState();
                 await host.SendTcpAsync(ClientPackets.requestStart, packet =>
                 {
-                    packet.Write(createdRoom.RoomId);
-                    packet.Write(createdRoom.RoundId);
+                    packet.Write(created.RoomId);
+                    packet.Write(created.RoundId);
                 }, token);
-                int[] ids = group.Select(client => client.ReadState().Id).ToArray();
-                await WaitForAsync(() => group.All(client =>
+                var ids = group.Select(c => c.ReadState().Id).ToArray();
+                await WaitForAsync(() => group.All(c =>
                 {
-                    ClientState state = client.ReadState();
-                    return IsPlaying(state) && state.Alive && state.RoomId == createdRoom.RoomId &&
-                        state.RoundId == createdRoom.RoundId + 1 && client.HasRoster(ids);
+                    var state = c.ReadState();
+                    return state.RoomId == created.RoomId && state.RoundId == created.RoundId + 1 &&
+                        IsPlaying(state) && state.Alive && c.HasRoster(ids);
                 }), errors, token);
+            }));
 
-                for (int member = 0; member < size; member++)
-                {
-                    SimulatedClient sender = group[member];
-                    ClientState state = sender.ReadState();
-                    rounds.Add(sender, state);
-                    if (active) group[(member + 1) % size].Watch(state.Id, sender.Trace);
-                }
-            }
-            catch (OperationCanceledException) when (!stop.IsCancellationRequested)
+            async Task<double> Join(SimulatedClient client, int room, int size)
             {
-                throw new TimeoutException($"Tạo/vào phòng hoặc bắt đầu ván {i + 1}/{roomCount} quá hạn.");
+                long sent = Stopwatch.GetTimestamp();
+                await client.SendTcpAsync(ClientPackets.joinRoom, packet => packet.Write(room), token);
+                await WaitForAsync(() => client.ReadState() is var state && state.RoomId == room && state.ReadyInRoom == size, errors, token);
+                return Stopwatch.GetElapsedTime(sent).TotalMilliseconds;
             }
         }
     }

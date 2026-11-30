@@ -4,10 +4,10 @@ namespace GameServer
 {
     static class ServerSend
     {
-        private static void SendTCPData(Client.TCP connection, Packet packet)
+        private static void SendTCPData(Client.TCP connection, Packet packet, string kind = "game")
         {
             Prepare(packet);
-            connection.SendData(packet);
+            connection.SendData(packet, kind);
         }
 
         private static void Prepare(Packet packet)
@@ -78,7 +78,7 @@ namespace GameServer
                 packet.Write((int)room.Phase);
                 packet.Write(readyCount);
                 packet.Write(room.WinnerId);
-                SendTCPData(slot.tcp, packet);
+                SendTCPData(slot.tcp, packet, "matchState");
             }
         }
 
@@ -111,7 +111,7 @@ namespace GameServer
             using var packet = new Packet((int)ServerPackets.playerDisconnected);
             WriteRound(packet, room);
             packet.Write(id);
-            BroadcastTCP(room, packet);
+            BroadcastTCP(room, packet, "playerDisconnected");
         }
 
         internal static void BroadcastPlayerPosition(GameLogic room, Player player)
@@ -196,11 +196,11 @@ namespace GameServer
             }
         }
 
-        private static void BroadcastTCP(GameLogic room, Packet packet)
+        private static void BroadcastTCP(GameLogic room, Packet packet, string kind = "game")
         {
             Prepare(packet);
             foreach (var slot in room.Members)
-                if (slot.player != null) slot.tcp.SendData(packet);
+                if (slot.player != null) slot.tcp.SendData(packet, kind);
         }
 
         internal static void SendMapData(GameLogic room, Client recipient)
