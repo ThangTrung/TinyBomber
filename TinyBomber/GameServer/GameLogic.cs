@@ -41,12 +41,15 @@ namespace GameServer
 
         internal void RemoveMember(Client slot)
         {
-            if (!members.Remove(slot)) return;
-
-            bool hadPlayer = slot.player != null;
+            if (!members.Remove(slot))
+                throw new InvalidOperationException($"Slot {slot.id} is missing from room {Id}.");
             slot.player = null;
             slot.Room = null;
-            if (hadPlayer) ServerSend.PlayerDisconnected(this, slot.id);
+        }
+
+        internal void NotifyMemberLeft(int slotId, bool hadPlayer)
+        {
+            if (hadPlayer) ServerSend.PlayerDisconnected(this, slotId);
             ServerSend.MatchState(this);
         }
 
@@ -249,7 +252,6 @@ namespace GameServer
                     }
                 }
             }
-            Console.WriteLine("[MAP] Da khoi tao ban do Custom 17x15 tren Server thanh cong!");
         }
 
         private static bool IsSpawnSafeZone(int col, int row)

@@ -14,6 +14,51 @@ public sealed class LoadClientMovementOrderingTests
     private readonly byte[] token = ProtocolV2.NewSessionToken();
 
     [Fact]
+    public void SoakDurationAndStepLimitAreValidatedSeparately()
+    {
+        var parse = LoadClient.GetType("GameServer.LoadClient.LoadOptions", true)!.GetMethod("Parse", Members)!;
+        object? Parse(int seconds, int warmup, int hz) => parse.Invoke(null, new object[]
+        {
+            new[] { "--mode", "gameplay-active", "--seconds", $"{seconds}", "--warmup-seconds", $"{warmup}",
+                "--movement-hz", $"{hz}" }
+        });
+        Assert.NotNull(Parse(900, 5, 20));
+        Assert.NotNull(Parse(595, 5, 50));
+        Assert.IsType<ArgumentException>(Assert.Throws<TargetInvocationException>(() => Parse(901, 5, 20)).InnerException);
+        Assert.IsType<ArgumentException>(Assert.Throws<TargetInvocationException>(() => Parse(596, 5, 50)).InnerException);
+    }
+
+    [Fact]
+    public void MovementTargetsRemainUniqueAndTraversableForTheFullStepBudget()
+    {
+        var pathType = LoadClient.GetType("GameServer.LoadClient.MovementPath", true)!;
+        var room = new GameLogic(1);
+        var slots = Enumerable.Range(1, Constants.MAX_PLAYERS)
+            .Select(id => new Client(id) { Username = "LoadClient", UdpConfirmed = true }).ToArray();
+        foreach (var slot in slots) Assert.True(room.TryAddMember(slot));
+        room.StartRound(slots[0], room.Id, 0, now: 0);
+        foreach (var slot in slots)
+        {
+            var player = Assert.IsType<Player>(slot.player);
+            object start = Activator.CreateInstance(PositionType, player.x, player.y)!;
+            object path = Activator.CreateInstance(pathType, Members, null, new object[] { start, room.mapData }, null)!;
+            var x = PositionType.GetProperty("X")!;
+            var y = PositionType.GetProperty("Y")!;
+            var targets = new HashSet<(float, float)> { (player.x, player.y) };
+            (float X, float Y) previous = (player.x, player.y);
+            for (int step = 1; step <= 30_000; step++)
+            {
+                object target = Call(path, "Target", step)!;
+                (float X, float Y) next = ((float)x.GetValue(target)!, (float)y.GetValue(target)!);
+                Assert.True(targets.Add(next));
+                Assert.True(TerrainCollision.CanSweep(room.mapData, previous.X, previous.Y, next.X, next.Y));
+                Assert.InRange(Math.Abs(next.X - previous.X), 0.069f, 0.071f);
+                previous = next;
+            }
+        }
+    }
+
+    [Fact]
     public async Task TcpAndUdpEncodingUseTheSamePositiveSequence()
     {
         await using var client = ReadyClient();

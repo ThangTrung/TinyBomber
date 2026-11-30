@@ -84,9 +84,11 @@ public sealed class TcpHeartbeatTests
         Client slot = ReadySlot();
         var survivor = new Client(slot.id - 1);
         MakeReady(survivor, At(0));
-        GameLogic room = Server.CreateRoom();
+        GameLogic room = TestHost.CreateRoom();
         Assert.True(room.TryAddMember(slot));
         Assert.True(room.TryAddMember(survivor));
+        TestHost.Bind(slot, room);
+        TestHost.Bind(survivor, room);
         room.StartRound(slot, room.Id, 0);
         Assert.Equal(MatchPhase.Playing, room.Phase);
         Assert.NotNull(slot.player);
@@ -102,6 +104,7 @@ public sealed class TcpHeartbeatTests
             Server.UpdateConnection(slot.id, retired, At(20) - 1);
             Assert.Same(retired, slot.tcp);
             Server.UpdateConnection(slot.id, retired, At(20));
+            TestHost.Pump();
             Assert.True(handle.IsClosed);
             Assert.False(slot.IsReady);
             Assert.Null(slot.Room);
@@ -121,7 +124,7 @@ public sealed class TcpHeartbeatTests
 
             ServerHandle.HeartbeatPong(slot, retired, 1, At(39));
             Server.UpdateConnection(slot.id, retired, At(40));
-            Server.Disconnect(slot.id, retired);
+            TestHost.Disconnect(slot.id, retired);
             Assert.Same(replacement, slot.tcp);
             Assert.True(replacement.HeartbeatHasExpired(At(40)));
             ServerHandle.HeartbeatPong(slot, replacement, 1, At(39));
@@ -129,9 +132,9 @@ public sealed class TcpHeartbeatTests
         }
         finally
         {
-            Server.Disconnect(slot.id, slot.tcp);
+            TestHost.Disconnect(slot.id, slot.tcp);
             Server.clients.Remove(slot.id);
-            Server.RemoveFromRoom(survivor);
+            TestHost.Leave(survivor);
         }
     }
 

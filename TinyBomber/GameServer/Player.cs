@@ -52,15 +52,12 @@ namespace GameServer
             return true;
         }
 
-        internal void AcceptMovement(float targetX, float targetY, long? moveSeq, long? acceptedAt = null)
+        internal void AcceptMovement(float targetX, float targetY, long moveSeq, long? acceptedAt = null)
         {
             x = targetX;
             y = targetY;
-            if (moveSeq is long sequence)
-            {
-                LastAcceptedMoveSeq = sequence;
-                lastMoveAwaitingRefresh = acceptedAt;
-            }
+            LastAcceptedMoveSeq = moveSeq;
+            lastMoveAwaitingRefresh = acceptedAt;
         }
 
         internal bool TryTakeFinalPositionRefresh(long now, TimeSpan idleDelay)

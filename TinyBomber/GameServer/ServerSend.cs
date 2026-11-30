@@ -4,10 +4,10 @@ namespace GameServer
 {
     static class ServerSend
     {
-        private static void SendTCPData(Client.TCP connection, Packet packet)
+        private static void SendTCPData(Client.TCP connection, Packet packet, string kind = "game")
         {
             Prepare(packet);
-            connection.SendData(packet);
+            connection.SendData(packet, kind);
         }
 
         private static void Prepare(Packet packet)
@@ -78,7 +78,7 @@ namespace GameServer
                 packet.Write((int)room.Phase);
                 packet.Write(readyCount);
                 packet.Write(room.WinnerId);
-                SendTCPData(slot.tcp, packet);
+                SendTCPData(slot.tcp, packet, "matchState");
             }
         }
 
@@ -111,35 +111,28 @@ namespace GameServer
             using var packet = new Packet((int)ServerPackets.playerDisconnected);
             WriteRound(packet, room);
             packet.Write(id);
-            BroadcastTCP(room, packet);
+            BroadcastTCP(room, packet, "playerDisconnected");
         }
 
         internal static void BroadcastPlayerPosition(GameLogic room, Player player)
         {
-            bool ordered = player.LastAcceptedMoveSeq > 0;
             Packet? tcpPosition = null;
             try
             {
                 foreach (var slot in room.Members)
                 {
                     if (slot.id == player.id || slot.player == null) continue;
-                    // Movement formats are activated together. Do not send across versions.
-                    if (slot.tcp.UsesMovementOrdering != ordered) continue;
 
                     if (slot.UdpConfirmed && slot.tcp.SessionToken is byte[] token && slot.udp.endPoint != null)
                     {
-                        using var position = ordered
-                            ? ProtocolV4.CreateUdpPlayerPosition(token, room.Id, room.RoundId, player.id,
-                                player.LastAcceptedMoveSeq, player.x, player.y)
-                            : ProtocolV2.CreateUdpPlayerPosition(token, room.Id, room.RoundId, player.id, player.x, player.y);
+                        using var position = ProtocolV4.CreateUdpPlayerPosition(token, room.Id, room.RoundId, player.id,
+                            player.LastAcceptedMoveSeq, player.x, player.y);
                         slot.udp.SendData(position);
                     }
                     else
                     {
-                        tcpPosition ??= ordered
-                            ? ProtocolV4.CreateTcpPlayerPosition(room.Id, room.RoundId, player.id,
-                                player.LastAcceptedMoveSeq, player.x, player.y)
-                            : CreateLegacyPosition(room, player);
+                        tcpPosition ??= ProtocolV4.CreateTcpPlayerPosition(room.Id, room.RoundId, player.id,
+                            player.LastAcceptedMoveSeq, player.x, player.y);
                         slot.tcp.SendData(tcpPosition);
                     }
                 }
@@ -196,11 +189,11 @@ namespace GameServer
             }
         }
 
-        private static void BroadcastTCP(GameLogic room, Packet packet)
+        private static void BroadcastTCP(GameLogic room, Packet packet, string kind = "game")
         {
             Prepare(packet);
             foreach (var slot in room.Members)
-                if (slot.player != null) slot.tcp.SendData(packet);
+                if (slot.player != null) slot.tcp.SendData(packet, kind);
         }
 
         internal static void SendMapData(GameLogic room, Client recipient)
@@ -231,7 +224,7 @@ namespace GameServer
                 foreach (var slot in room.Members)
                 {
                     // TCP-only recipients already received this sequence on the reliable path.
-                    if (slot.id == player.id || slot.player == null || !slot.tcp.UsesMovementOrdering ||
+                    if (slot.id == player.id || slot.player == null ||
                         !slot.IsReady || slot.tcp.SessionToken == null || slot.udp.endPoint == null)
                         continue;
 
@@ -250,25 +243,9 @@ namespace GameServer
         internal static void SnapPlayerPosition(GameLogic room, Client recipient, Player player)
         {
             EventMetrics.Record(ServerEvent.Correction);
-            using var packet = recipient.tcp.UsesMovementOrdering
-                ? ProtocolV4.CreateTcpPlayerCorrection(room.Id, room.RoundId, player.id,
-                    player.LastProcessedMoveSeq, player.LastAcceptedMoveSeq, player.x, player.y)
-                : CreateLegacyPosition(room, player);
+            using var packet = ProtocolV4.CreateTcpPlayerCorrection(room.Id, room.RoundId, player.id,
+                player.LastProcessedMoveSeq, player.LastAcceptedMoveSeq, player.x, player.y);
             recipient.tcp.SendData(packet);
-        }
-
-        private static void WriteRound(Packet packet, GameLogic room)
-        {
-            packet.Write(room.Id);
-            packet.Write(room.RoundId);
-        }
-
-        private static Packet CreateLegacyPosition(GameLogic room, Player player)
-        {
-            var packet = new Packet((int)ServerPackets.playerPosition);
-            WritePosition(packet, room, player);
-            Prepare(packet);
-            return packet;
         }
 
         private static void WritePosition(Packet packet, GameLogic room, Player player)
@@ -278,5 +255,12 @@ namespace GameServer
             packet.Write(player.x);
             packet.Write(player.y);
         }
+
+        private static void WriteRound(Packet packet, GameLogic room)
+        {
+            packet.Write(room.Id);
+            packet.Write(room.RoundId);
+        }
+
     }
 }

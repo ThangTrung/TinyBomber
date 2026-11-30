@@ -90,7 +90,7 @@ public sealed class HandshakeDeadlineTests
             ServerHandle.ClientHello(slot, next, ProtocolV5.Version, slot.id, "Replacement", Deadline + 1);
             next.socket = nextSocket;
             Server.ExpireHandshake(slot.id, first, Deadline + 1);
-            Server.Disconnect(slot.id, first);
+            TestHost.Disconnect(slot.id, first);
             Assert.False(ServerHandle.RegisterUdp(slot, first, firstUdp,
                 new IPEndPoint(IPAddress.Loopback, 12345), next.SessionToken!, Deadline + 1));
             Assert.Same(nextSocket, slot.tcp.socket);
@@ -491,7 +491,7 @@ public sealed class HandshakeDeadlineTests
         return different;
     }
 
-    private static byte[] ClientFrame(ClientPackets type, Action<Packet>? write)
+    internal static byte[] ClientFrame(ClientPackets type, Action<Packet>? write)
     {
         using var packet = new Packet((int)type);
         write?.Invoke(packet);
@@ -512,7 +512,7 @@ public sealed class HandshakeDeadlineTests
         }
     }
 
-    private sealed class Peer : IDisposable
+    internal sealed class Peer : IDisposable
     {
         private readonly TcpClient tcp = new();
         internal readonly UdpClient Udp;

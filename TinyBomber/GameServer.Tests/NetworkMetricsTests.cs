@@ -48,6 +48,7 @@ public sealed class NetworkMetricsTests(Xunit.Abstractions.ITestOutputHelper out
             for (int i = 1; i <= frames; i++)
             {
                 using var ack = ProtocolV4.CreateTcpPlayerPosition(1, 1, 1, i, 0, 0);
+                Assert.Equal(Client.TCP.SendByteLimit / frames, ack.Length());
                 tcp.SendData(ack);
             }
             await Task.Delay(150, timeout.Token);
@@ -195,7 +196,7 @@ public sealed class NetworkMetricsTests(Xunit.Abstractions.ITestOutputHelper out
                 (IPEndPoint)recipient.Client.LocalEndPoint!, null, (sender, Server.Network));
             using var completed = operation.AsyncWaitHandle;
             Assert.True(completed.WaitOne(TimeSpan.FromSeconds(5)));
-            Server.Disconnect(slotId, slot.tcp);
+            TestHost.Disconnect(slotId, slot.tcp);
             var newTcp = slot.tcp;
             var newUdp = slot.udp;
             UdpSocket.SetValue(null, replacement);
@@ -251,7 +252,7 @@ public sealed class NetworkMetricsTests(Xunit.Abstractions.ITestOutputHelper out
             typeof(Client.TCP).GetField("stream", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .SetValue(connection, stream);
             Server.clients.Add(slotId, slot);
-            ThreadManager.Initialize();
+
             var before = Server.Network.ReadTotals();
             try
             {
@@ -262,11 +263,92 @@ public sealed class NetworkMetricsTests(Xunit.Abstractions.ITestOutputHelper out
             }
             finally
             {
-                ThreadManager.UpdateMain();
+                TestHost.Pump();
                 Server.clients.Remove(slotId);
             }
         }
         finally { listener.Stop(); }
+    }
+
+    [Theory]
+    [InlineData(1, 2048)]
+    [InlineData(1000, 204)]
+    public async Task BlockedWriteCountsTowardsBothCapsAndRetiresOnlyItsWrapper(int bytes, int allowed)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var peer = new TcpClient();
+        await peer.ConnectAsync((IPEndPoint)listener.LocalEndpoint);
+        using var accepted = await listener.AcceptTcpClientAsync();
+        using var stream = new PausedStream(accepted.Client);
+        var slot = new Client(int.MaxValue);
+        var old = slot.tcp;
+        old.Attach(accepted);
+        typeof(Client.TCP).GetField("stream", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(old, stream);
+        Server.clients.Add(slot.id, slot);
+        try
+        {
+            using var frame = new Packet(new byte[bytes]);
+            for (int i = 0; i < allowed; i++) old.SendData(frame);
+            Assert.False(old.Closing);
+            Assert.Equal(allowed - 1, old.ReadTransport().Pending);
+            Assert.Equal(1, old.ReadTransport().InFlight);
+            old.SendData(frame);
+            old.SendData(frame);
+            Assert.True(old.Closing);
+            Assert.Equal(allowed - 1, old.ReadTransport().Pending);
+            Assert.Equal(1, Server.Rooms.Control.GetWaitingActionCount());
+            TestHost.Pump();
+            Assert.NotSame(old, slot.tcp);
+            Assert.False(slot.tcp.Closing);
+        }
+        finally
+        {
+            stream.Resume.SetResult();
+            Server.clients.Remove(slot.id);
+        }
+    }
+
+    [Fact]
+    public async Task SlowLoopbackReaderAtLimitReleasesOnlyItsSlot()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        var ports = Server.Start(2, IPAddress.Loopback, 0, 0);
+        try
+        {
+            using var slow = await HandshakeDeadlineTests.Peer.OpenAsync(ports.TcpPort, token);
+            await slow.CompleteHandshakeAsync(ports.UdpPort, token);
+            using var healthy = await HandshakeDeadlineTests.Peer.OpenAsync(ports.TcpPort, token);
+            await healthy.CompleteHandshakeAsync(ports.UdpPort, token);
+            await slow.SendAsync(ClientPackets.createRoom, token);
+            using var created = await slow.ReadAsync(ServerPackets.roomChanged, token);
+            var slot = Server.clients[slow.SlotId];
+            var old = slot.tcp;
+            using var frame = ProtocolV4.CreateTcpPlayerPosition(created.ReadInt(), 1, slow.SlotId, 1, 0, 0);
+            // Leave this peer's receive window closed while the other peer remains responsive.
+            while (!old.Closing)
+            {
+                token.ThrowIfCancellationRequested();
+                old.SendData(frame);
+            }
+            while (Server.WriteContext(slot.id, old).Current) await Task.Delay(5, token);
+            Assert.Null(slot.Room);
+            Assert.Null(old.Membership);
+            using var replacement = await HandshakeDeadlineTests.Peer.OpenAsync(ports.TcpPort, token);
+            Assert.Equal(slow.SlotId, replacement.SlotId);
+            await healthy.SendAsync(ClientPackets.createRoom, token);
+            using var next = await healthy.ReadAsync(ServerPackets.roomChanged, token);
+            Assert.True(next.ReadInt() > 0);
+        }
+        finally { Server.Shutdown(); }
+    }
+
+    private sealed class PausedStream(Socket socket) : NetworkStream(socket, false)
+    {
+        internal readonly TaskCompletionSource Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+            => new(Resume.Task);
     }
 
     private sealed class FailingNetworkStream(Socket socket) : NetworkStream(socket, false)

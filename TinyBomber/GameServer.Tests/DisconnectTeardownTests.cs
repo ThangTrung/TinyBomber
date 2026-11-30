@@ -35,7 +35,7 @@ public sealed class DisconnectTeardownTests(ITestOutputHelper output)
         }
 
         // Queue delayed cleanup for the departed wrapper, then let a new socket occupy the slot.
-        ThreadManager.EnqueueAction(() => Server.Disconnect(departed.Slot.id, departed.Connection));
+        Server.Rooms.Control.EnqueueAction(() => Server.Disconnect(departed.Slot.id, departed.Connection));
         var replacement = await fixture.OpenAsync(departed.Slot, token);
         await DrainAsync(1, token);
         Assert.Same(replacement.Connection, replacement.Slot.tcp);
@@ -85,7 +85,7 @@ public sealed class DisconnectTeardownTests(ITestOutputHelper output)
 
             if (survivors.Length > 0)
             {
-                Assert.Same(room, Server.FindRoom(room.Id));
+                Assert.Same(room, TestHost.FindRoom(room.Id));
                 room.UpdateRound(Stopwatch.GetTimestamp());
                 Assert.Equal(survivors.Length == 1 ? MatchPhase.Finished : MatchPhase.Playing, room.Phase);
                 if (survivors.Length == 1) await survivors[0].ExpectMatchStateAsync(room, token);
@@ -95,7 +95,7 @@ public sealed class DisconnectTeardownTests(ITestOutputHelper output)
         Assert.Equal(MatchPhase.Finished, room.Phase);
         Assert.Equal(peers[^1].Slot.id, room.WinnerId);
         Assert.Equal(1, room.RoundId);
-        Assert.Null(Server.FindRoom(room.Id));
+        Assert.Null(TestHost.FindRoom(room.Id));
         Assert.Equal(errorsBefore, Server.Network.ReadTotals().TcpSendErrors);
     }
 
@@ -124,13 +124,13 @@ public sealed class DisconnectTeardownTests(ITestOutputHelper output)
         Assert.All(peers, peer => peer.AssertReleased());
         Assert.Empty(firstRoom.Members);
         Assert.Empty(secondRoom.Members);
-        Assert.Null(Server.FindRoom(firstRoom.Id));
-        Assert.Null(Server.FindRoom(secondRoom.Id));
+        Assert.Null(TestHost.FindRoom(firstRoom.Id));
+        Assert.Null(TestHost.FindRoom(secondRoom.Id));
 
         var replacement = await fixture.OpenAsync(firstPeers[0].Slot, token);
         // Send failures from the closing batch can queue additional disconnects for the old TCP wrappers.
-        ThreadManager.UpdateMain();
-        Assert.Equal(0, ThreadManager.LastBatchMetrics.Failed);
+        TestHost.Pump();
+        Assert.Equal(0, TestHost.LastFailed);
         Assert.Same(replacement.Connection, replacement.Slot.tcp);
         await replacement.SendAsync(ClientPackets.createRoom, token);
         await DrainAsync(1, token);
@@ -239,7 +239,7 @@ public sealed class DisconnectTeardownTests(ITestOutputHelper output)
         for (int round = 1; round <= roundCount; round++)
         {
             Assert.Equal((round, MatchPhase.Playing, 0), (room.RoundId, room.Phase, room.WinnerId));
-            Assert.Same(room, Server.FindRoom(room.Id));
+            Assert.Same(room, TestHost.FindRoom(room.Id));
             Assert.Equal(new[] { first, second }, room.Members);
             Assert.Equal(connectedBefore + 2, Server.clients.Values.Count(slot => slot.tcp.socket != null));
             Assert.Equal(readyBefore + 2, Server.clients.Values.Count(slot => slot.IsReady));
@@ -275,7 +275,7 @@ public sealed class DisconnectTeardownTests(ITestOutputHelper output)
             {
                 await peers[0].SendAsync(ClientPackets.placeBomb, token, room.Id, round - 1);
                 await DrainAsync(1, token);
-                ServerHandle.PlayerMovement(first, room.Id, round - 1, players[0].x, players[0].y, 0, 99);
+                ServerHandle.PlayerMovement(first, room.Id, round - 1, players[0].x, players[0].y, 99, 0);
                 Assert.Equal(0, room.ActiveBombCount(players[0]));
                 Assert.Equal(0, players[0].LastProcessedMoveSeq);
             }
@@ -358,10 +358,10 @@ public sealed class DisconnectTeardownTests(ITestOutputHelper output)
             peer.AssertReleased();
         }
         Assert.Empty(room.Members);
-        Assert.Null(Server.FindRoom(room.Id));
+        Assert.Null(TestHost.FindRoom(room.Id));
         Assert.Equal(connectedBefore, Server.clients.Values.Count(slot => slot.tcp.socket != null));
         Assert.Equal(readyBefore, Server.clients.Values.Count(slot => slot.IsReady));
-        output.WriteLine($"Verified {roundCount} rounds on two sessions: 10 wins and 10 draws. Queue after teardown: {ThreadManager.GetWaitingActionCount()}.");
+        output.WriteLine($"Verified {roundCount} rounds on two sessions: 10 wins and 10 draws. Queue after teardown: {TestHost.Waiting}.");
     }
 
     [Fact]
@@ -405,16 +405,20 @@ public sealed class DisconnectTeardownTests(ITestOutputHelper output)
         var oldToken = departing.Connection.SessionToken;
         await departing.SendAsync(ClientPackets.createRoom, token);
         await WaitForActionsAsync(1, token);
-        Server.Disconnect(departing.Slot.id, departing.Connection);
-        Assert.Null(Server.FindRoom(roomA.Id));
+        TestHost.Disconnect(departing.Slot.id, departing.Connection);
+        Assert.Null(TestHost.FindRoom(roomA.Id));
         var replacement = await fixture.OpenAsync(departing.Slot, token);
         Assert.False(oldToken!.SequenceEqual(replacement.Connection.SessionToken!));
+        // The original request was drained before the worker acknowledged cleanup.
+        // Deliver the same retired connection's request once more after slot reuse.
+        var lateCreate = Server.Rooms.ChangeRoom(departing.Slot, departing.Connection, RoomOperation.Create, 0);
         await DrainAsync(1, token);
+        await lateCreate.WaitAsync(token);
         Assert.Same(replacement.Connection, replacement.Slot.tcp);
         Assert.Null(replacement.Slot.Room);
         Assert.Null(replacement.Slot.player);
 
-        Assert.Same(roomB, Server.FindRoom(roomB.Id));
+        Assert.Same(roomB, TestHost.FindRoom(roomB.Id));
         Assert.Same(ownerB, b[0].Slot.player);
         Assert.Equal(1, roomB.ActiveBombCount(ownerB));
         Assert.Contains((5, 5), roomB.BombUps);
@@ -443,12 +447,12 @@ public sealed class DisconnectTeardownTests(ITestOutputHelper output)
         replacement.Close();
         await DrainAsync(1, token);
         replacement.AssertReleased();
-        Assert.Null(Server.FindRoom(waitingRoom.Id));
+        Assert.Null(TestHost.FindRoom(waitingRoom.Id));
     }
 
     private static async Task WaitForActionsAsync(int minimumActions, CancellationToken token)
     {
-        while (ThreadManager.GetWaitingActionCount() < minimumActions)
+        while (TestHost.Waiting < minimumActions)
             await Task.Delay(5, token);
     }
 
@@ -456,8 +460,8 @@ public sealed class DisconnectTeardownTests(ITestOutputHelper output)
     {
         // The queue count, not elapsed time, controls when the update thread may apply the batch.
         await WaitForActionsAsync(minimumActions, token);
-        ThreadManager.UpdateMain();
-        Assert.Equal(0, ThreadManager.LastBatchMetrics.Failed);
+        TestHost.Pump();
+        Assert.Equal(0, TestHost.LastFailed);
     }
 
     private sealed class SocketFixture : IDisposable
@@ -468,8 +472,8 @@ public sealed class DisconnectTeardownTests(ITestOutputHelper output)
 
         public SocketFixture()
         {
-            ThreadManager.Initialize();
-            ThreadManager.UpdateMain();
+
+            TestHost.Pump();
             listener.Start();
         }
 
@@ -484,8 +488,12 @@ public sealed class DisconnectTeardownTests(ITestOutputHelper output)
                 group[i] = await OpenAsync(slot, token);
             }
 
-            var room = controlledRoom ?? Server.CreateRoom();
-            foreach (var peer in group) Assert.True(room.TryAddMember(peer.Slot));
+            var room = controlledRoom ?? TestHost.CreateRoom();
+            foreach (var peer in group)
+            {
+                Assert.True(room.TryAddMember(peer.Slot));
+                TestHost.Bind(peer.Slot, room);
+            }
             room.StartRound(group[0].Slot, room.Id, 0);
             await ExpectRoundAsync(room, group, token);
             return (room, group);
@@ -544,9 +552,9 @@ public sealed class DisconnectTeardownTests(ITestOutputHelper output)
 
         public void Dispose()
         {
-            foreach (var slot in slots) Server.Disconnect(slot.id, slot.tcp);
+            foreach (var slot in slots) TestHost.Disconnect(slot.id, slot.tcp);
             foreach (var peer in peers) peer.Close();
-            ThreadManager.UpdateMain();
+            TestHost.Pump();
             foreach (var slot in slots) Server.clients.Remove(slot.id);
             listener.Stop();
         }

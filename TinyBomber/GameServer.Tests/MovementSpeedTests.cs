@@ -13,8 +13,12 @@ public sealed class MovementSpeedTests
 
     public MovementSpeedTests()
     {
+        mover.tcp.SessionToken = ProtocolV2.NewSessionToken();
+        peer.tcp.SessionToken = ProtocolV2.NewSessionToken();
         Assert.True(room.TryAddMember(mover));
         Assert.True(room.TryAddMember(peer));
+        TestHost.Bind(mover, room);
+        TestHost.Bind(peer, room);
         room.StartRound(mover, room.Id, 0, now: 0);
         Assert.Equal(MatchPhase.Playing, room.Phase);
         Array.Clear(room.mapData);
@@ -83,8 +87,7 @@ public sealed class MovementSpeedTests
         long appliedAt = At(100);
         var observed = new List<float>();
 
-        ThreadManager.Initialize();
-        ThreadManager.ResetStats();
+        TestHost.Pump();
         try
         {
             EnqueueMovement(0.08f, udp: true);
@@ -93,24 +96,25 @@ public sealed class MovementSpeedTests
             EnqueueMovement(0f, udp: false);
             EnqueueMovement(0.08f, udp: true);
 
-            ThreadManager.UpdateMain();
+            TestHost.Pump();
 
             Assert.Equal(new[] { 0.08f, 0f, 0.08f, 0f, 0f }, observed);
         }
         finally
         {
-            ThreadManager.ResetStats();
+            TestHost.Pump();
         }
 
         void EnqueueMovement(float x, bool udp)
         {
-            ThreadManager.EnqueueAction(() =>
+            mover.tcp.EnqueueGameplay(mover, mover.tcp.Membership, _ =>
             {
+                long sequence = mover.player!.LastProcessedMoveSeq + 1;
                 if (udp)
                     ServerHandle.UdpMovement(mover, mover.tcp, mover.udp, endpoint,
-                        token, room.Id, room.RoundId, x, 0f, appliedAt);
+                        token, room.Id, room.RoundId, x, 0f, sequence, appliedAt);
                 else
-                    ServerHandle.PlayerMovement(mover, room.Id, room.RoundId, x, 0f, appliedAt);
+                    ServerHandle.PlayerMovement(mover, room.Id, room.RoundId, x, 0f, sequence, appliedAt);
                 observed.Add(mover.player!.x);
             });
         }
@@ -148,7 +152,7 @@ public sealed class MovementSpeedTests
         Assert.Equal((-0.32f, 0.5f), Move(-0.24f, 0.5f, 0));
         Assert.Equal((-0.40f, 0.5f), Move(-0.40f, 0.5f, 0));
 
-        ServerHandle.PlayerMovement(peer, room.Id, room.RoundId, -0.40f, 0.5f, now: 0);
+        ServerHandle.PlayerMovement(peer, room.Id, room.RoundId, -0.40f, 0.5f, moveSeq: 1, now: 0);
         Assert.Equal((-0.40f, 0.5f), (peer.player.x, peer.player.y));
     }
 
@@ -159,11 +163,11 @@ public sealed class MovementSpeedTests
         mover.udp.endPoint = endpoint;
         mover.tcp.SessionToken = ProtocolV2.NewSessionToken();
         ServerHandle.UdpMovement(mover, mover.tcp, mover.udp, endpoint, ProtocolV2.NewSessionToken(),
-            room.Id, room.RoundId, 0.08f, 0f, now: 0);
-        ServerHandle.PlayerMovement(mover, room.Id + 1, room.RoundId, 0.08f, 0f, now: 0);
-        ServerHandle.PlayerMovement(mover, room.Id, room.RoundId + 1, 0.08f, 0f, now: 0);
+            room.Id, room.RoundId, 0.08f, 0f, moveSeq: 1, now: 0);
+        ServerHandle.PlayerMovement(mover, room.Id + 1, room.RoundId, 0.08f, 0f, moveSeq: 1, now: 0);
+        ServerHandle.PlayerMovement(mover, room.Id, room.RoundId + 1, 0.08f, 0f, moveSeq: 1, now: 0);
         mover.player!.isAlive = false;
-        ServerHandle.PlayerMovement(mover, room.Id, room.RoundId, 0.08f, 0f, now: 0);
+        ServerHandle.PlayerMovement(mover, room.Id, room.RoundId, 0.08f, 0f, moveSeq: 1, now: 0);
         Assert.Equal((0f, 0f), (mover.player.x, mover.player.y));
 
         mover.player.isAlive = true;
@@ -198,7 +202,7 @@ public sealed class MovementSpeedTests
             Server.clients[mover.id] = mover;
             try
             {
-                Server.Disconnect(mover.id, originalTcp);
+                TestHost.Disconnect(mover.id, originalTcp);
                 Assert.NotSame(originalTcp, mover.tcp);
             }
             finally
@@ -226,7 +230,7 @@ public sealed class MovementSpeedTests
 
     private (float X, float Y) Move(float x, float y, int milliseconds)
     {
-        ServerHandle.PlayerMovement(mover, room.Id, room.RoundId, x, y, At(milliseconds));
+        ServerHandle.PlayerMovement(mover, room.Id, room.RoundId, x, y, mover.player!.LastProcessedMoveSeq + 1, At(milliseconds));
         return (mover.player!.x, mover.player.y);
     }
 
@@ -235,10 +239,11 @@ public sealed class MovementSpeedTests
     private static void AssertHasOnlyInitialCredit(GameLogic currentRoom, Client current)
     {
         Player player = Assert.IsType<Player>(current.player);
+        current.tcp.SessionToken ??= ProtocolV2.NewSessionToken();
         var spawn = (player.x, player.y);
-        ServerHandle.PlayerMovement(current, currentRoom.Id, currentRoom.RoundId, spawn.x + 0.125f, spawn.y, At(1000));
+        ServerHandle.PlayerMovement(current, currentRoom.Id, currentRoom.RoundId, spawn.x + 0.125f, spawn.y, 1, At(1000));
         Assert.Equal(spawn, (player.x, player.y));
-        ServerHandle.PlayerMovement(current, currentRoom.Id, currentRoom.RoundId, spawn.x + 0.08f, spawn.y, At(1000));
+        ServerHandle.PlayerMovement(current, currentRoom.Id, currentRoom.RoundId, spawn.x + 0.08f, spawn.y, 2, At(1000));
         Assert.Equal((spawn.x + 0.08f, spawn.y), (player.x, player.y));
     }
 }

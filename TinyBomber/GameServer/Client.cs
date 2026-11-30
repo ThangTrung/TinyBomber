@@ -21,7 +21,7 @@ namespace GameServer
         {
             id = _clientId;
             tcp = new TCP(id);
-            udp = new UDP(id);
+            udp = new UDP();
         }
 
         public class TCP
@@ -32,26 +32,38 @@ namespace GameServer
             public TcpClient socket = null!;
             private readonly int id;
             private static long nextConnection;
+            private static long lastWriteWarning, lastReadWarning;
             private readonly long connectionId = Interlocked.Increment(ref nextConnection);
             private long? handshakeDeadline;
             private NetworkStream stream = null!;
             private byte[] receiveBuffer = null!;
             private TcpFrameReader frameReader = null!;
-            private readonly Queue<(byte[] Frame, bool Heartbeat)> pendingWrites = new();
+            private readonly Queue<(byte[] Frame, string Kind)> pendingWrites = new();
+            internal const int SendFrameLimit = 2048;
+            internal const int SendByteLimit = SendFrameLimit * 100; // encrypted V4 position ACK, checked by fixture
+            private int pendingBytes, inFlightBytes;
+            private int disconnectRequested;
+            internal bool Closing => Retiring || Volatile.Read(ref disconnectRequested) != 0;
+            internal bool RequestDisconnectOnce() => !Retiring && Interlocked.Exchange(ref disconnectRequested, 1) == 0;
+            internal int RegistrationPending, ProbePending;
             private bool writing;
             private bool heartbeatWritePending;
             private bool writeFailed;
             private volatile bool closed;
-            // Published by the update thread after hello validation and read by receive callbacks.
-            internal volatile int AcceptedProtocolVersion;
-            internal bool UsesMovementOrdering => AcceptedProtocolVersion == ProtocolV5.Version;
-            // Read and written by the server update thread.
-            internal byte[]? SessionToken { get; set; }
+            internal volatile bool Retiring;
+            internal volatile RoomMembership? Membership;
+            // Coordinator-owned while a membership change is in flight.
+            internal GameplayWorker? PendingOwner;
+
+            // The coordinator grants a session before publishing its gameplay route.
+            // Stable throughout membership, including worker cleanup.
+            internal volatile byte[]? SessionToken;
             private long? lastHeartbeatProof;
             private int highWater, inFlight;
             private long? challengeStarted;
             private long rttSamples;
             private double rttTotalMs;
+            internal HeartbeatRtt? LatestRtt { get; private set; }
 
             internal TransportSample ReadTransport()
             {
@@ -102,6 +114,7 @@ namespace GameServer
                 {
                     closed = true;
                     pendingWrites.Clear();
+                    pendingBytes = 0;
                     heartbeatWritePending = false;
                 }
                 socket?.Close();
@@ -134,8 +147,10 @@ namespace GameServer
                 if (pendingChallenge != sequence || HeartbeatHasExpired(now)) return;
                 if (challengeStarted is long started)
                 {
+                    var rtt = new HeartbeatRtt(now, Stopwatch.GetElapsedTime(started, now).TotalMilliseconds);
+                    LatestRtt = rtt;
                     rttSamples++;
-                    rttTotalMs += Stopwatch.GetElapsedTime(started, now).TotalMilliseconds;
+                    rttTotalMs += rtt.Milliseconds;
                 }
                 challengeStarted = null;
                 pendingChallenge = null;
@@ -143,22 +158,35 @@ namespace GameServer
                 heartbeatAttempt = 0;
             }
 
-            public void SendData(Packet packet) => QueueWrite(packet, heartbeat: false);
+            public void SendData(Packet packet, string kind = "game") => QueueWrite(packet, kind);
+            internal bool SendHeartbeat(Packet packet) => QueueWrite(packet, "heartbeat");
 
-            internal bool SendHeartbeat(Packet packet) => QueueWrite(packet, heartbeat: true);
-
-            private bool QueueWrite(Packet packet, bool heartbeat)
+            private bool QueueWrite(Packet packet, string kind)
             {
+                bool overflow;
                 lock (pendingWrites)
                 {
-                    if (socket == null || closed || writeFailed || (heartbeat && heartbeatWritePending)) return false;
-                    pendingWrites.Enqueue((packet.ToArray(), heartbeat));
-                    highWater = Math.Max(highWater, pendingWrites.Count);
-                    if (heartbeat) heartbeatWritePending = true;
-                    if (writing) return true;
-                    writing = true;
+                    if (socket == null || closed || Closing || writeFailed ||
+                        (kind == "heartbeat" && heartbeatWritePending)) return false;
+                    overflow = pendingWrites.Count + inFlight >= SendFrameLimit ||
+                        packet.Length() > SendByteLimit - pendingBytes - inFlightBytes;
+                    if (overflow) writeFailed = true;
+                    else
+                    {
+                        byte[] frame = packet.ToArray();
+                        pendingWrites.Enqueue((frame, kind));
+                        pendingBytes += frame.Length;
+                        highWater = Math.Max(highWater, pendingWrites.Count);
+                        if (kind == "heartbeat") heartbeatWritePending = true;
+                        if (writing) return true;
+                        writing = true;
+                    }
                 }
-
+                if (overflow)
+                {
+                    Server.QueueDisconnect(id, this, "tcp-send-limit");
+                    return false;
+                }
                 _ = WritePending();
                 return true;
             }
@@ -169,19 +197,21 @@ namespace GameServer
                 {
                     while (true)
                     {
-                        (byte[] Frame, bool Heartbeat) write;
+                        (byte[] Frame, string Kind) write;
                         lock (pendingWrites)
                         {
-                            if (closed || !pendingWrites.TryDequeue(out write))
+                            if (closed || writeFailed || !pendingWrites.TryDequeue(out write))
                             {
                                 writing = false;
                                 return;
                             }
+                            pendingBytes -= write.Frame.Length;
+                            inFlightBytes = write.Frame.Length;
+                            inFlight = 1;
                         }
 
                         try
                         {
-                            Volatile.Write(ref inFlight, 1);
                             await stream.WriteAsync(write.Frame.AsMemory()).ConfigureAwait(false);
                         }
                         catch (Exception error)
@@ -194,18 +224,19 @@ namespace GameServer
                             bool wrapperClosed = closed;
                             bool localClose = wrapperClosed && (error is ObjectDisposedException || socketError is
                                 SocketError.OperationAborted or SocketError.Interrupted or SocketError.NotSocket);
-                            Console.WriteLine($"[TCP_WRITE_ERROR] utc={DateTimeOffset.UtcNow:O} slot={id} connection={connectionId} " +
+                            if (Server.BenchmarkMetricsEnabled || Server.ShouldLog(ref lastWriteWarning))
+                                Console.Error.WriteLine($"[TCP_WRITE_ERROR] utc={DateTimeOffset.UtcNow:O} slot={id} connection={connectionId} " +
                                 $"type={error.GetType().Name} socket={socketError?.ToString() ?? "unknown"} closed={wrapperClosed} " +
                                 $"current={context.Current} stopping={context.Stopping} pending={pending} in_flight=1 " +
-                                $"frame={(write.Heartbeat ? "heartbeat" : "unknown")} bytes={write.Frame.Length} " +
+                                $"frame={write.Kind} bytes={write.Frame.Length} " +
                                 $"classification={(localClose ? "local-close" : "unclassified")}");
 
                             throw;
                         }
-                        finally { Volatile.Write(ref inFlight, 0); }
+                        finally { lock (pendingWrites) { inFlight = 0; inFlightBytes = 0; } }
                         EventMetrics.Record(ServerEvent.TcpFrameWritten);
                         Server.Network.RecordTcpWrite(write.Frame.Length);
-                        if (write.Heartbeat)
+                        if (write.Kind == "heartbeat")
                         {
                             lock (pendingWrites) heartbeatWritePending = false;
                         }
@@ -219,13 +250,14 @@ namespace GameServer
                         writing = false;
                         heartbeatWritePending = false;
                         pendingWrites.Clear();
+                        pendingBytes = 0;
                     }
                     if (closed) return;
-                    ThreadManager.EnqueueAction(() => Server.Disconnect(id, this));
+                    Server.QueueDisconnect(id, this);
                 }
             }
 
-            private void HandleFrame(byte[] _data)
+            private Task HandleFrame(byte[] _data)
             {
                 EventMetrics.Record(ServerEvent.TcpFrameReceived);
                 using (Packet _packet = new Packet(_data))
@@ -238,31 +270,28 @@ namespace GameServer
                     if (packetId == (int)ClientPackets.clientHello)
                     {
                         var hello = ProtocolV2.ReadClientHello(_packet);
-                        EnqueueCurrent(slot => ServerHandle.ClientHello(slot, this, hello.Version, hello.SlotId, hello.Username));
-                        return;
+                        return EnqueueCurrent(slot => ServerHandle.ClientHello(slot, this, hello.Version, hello.SlotId, hello.Username));
                     }
                     if (packetId == (int)ClientPackets.udpConfirm)
                     {
                         var confirm = ProtocolV2.ReadUdpConfirm(_packet);
-                        EnqueueCurrent(slot => ServerHandle.ConfirmUdp(slot, this, confirm.Token, confirm.Nonce));
-                        return;
+                        return EnqueueCurrent(slot => ServerHandle.ConfirmUdp(slot, this, confirm.Token, confirm.Nonce));
                     }
                     if (packetId == (int)ClientPackets.heartbeatPong)
                     {
                         long sequence = ProtocolV3.ReadHeartbeatPong(_packet);
-                        EnqueueCurrent(slot => ServerHandle.HeartbeatPong(slot, this, sequence));
-                        return;
+                        return EnqueueCurrent(slot => ServerHandle.HeartbeatPong(slot, this, sequence));
                     }
                     if (packetId is (int)ClientPackets.welcomeReceived or (int)ClientPackets.udpReady)
                         throw new InvalidDataException($"Legacy v1 handshake packet on a v{ProtocolV5.Version} server.");
                     if (packetId == (int)ClientPackets.playerMovementV4)
                     {
-                        if (!UsesMovementOrdering) return;
+                        if (SessionToken == null) return Task.CompletedTask;
                         var move = ProtocolV4.ReadTcpPlayerMovement(_packet);
                         EventMetrics.Record(ServerEvent.MoveTcp);
-                        EnqueueCurrent(slot => ServerHandle.PlayerMovement(slot, move.RoomId, move.RoundId,
+                        EnqueueGameplay(slot => ServerHandle.PlayerMovement(slot, move.RoomId, move.RoundId,
                             move.X, move.Y, moveSeq: move.MoveSeq));
-                        return;
+                        return Task.CompletedTask;
                     }
 
                     _packet.ReadInt();
@@ -270,49 +299,70 @@ namespace GameServer
                     {
                         int roomId = _packet.ReadInt();
                         int roundId = _packet.ReadInt();
-                        EnqueueCurrent(slot => slot.Room?.PlaceBomb(slot, roomId, roundId));
-                    }
-                    else if (packetId == (int)ClientPackets.playerMovement && !UsesMovementOrdering)
-                    {
-                        int roomId = _packet.ReadInt();
-                        int roundId = _packet.ReadInt();
-                        float _x = _packet.ReadFloat();
-                        float _y = _packet.ReadFloat();
-                        EnqueueCurrent(slot => ServerHandle.PlayerMovement(slot, roomId, roundId, _x, _y));
+                        EnqueueGameplay(slot => slot.Room?.PlaceBomb(slot, roomId, roundId));
                     }
                     else if (packetId == (int)ClientPackets.requestStart)
                     {
                         int roomId = _packet.ReadInt();
                         int roundId = _packet.ReadInt();
-                        EnqueueCurrent(slot => slot.Room?.StartRound(slot, roomId, roundId));
+                        EnqueueGameplay(slot => slot.Room?.StartRound(slot, roomId, roundId));
                     }
                     else if (packetId == (int)ClientPackets.createRoom)
                     {
-                        EnqueueCurrent(ServerHandle.CreateRoom);
+                        return ChangeRoom(RoomOperation.Create, 0);
                     }
                     else if (packetId == (int)ClientPackets.joinRoom)
                     {
                         int roomId = _packet.ReadInt();
-                        EnqueueCurrent(slot => ServerHandle.JoinRoom(slot, roomId));
+                        return ChangeRoom(RoomOperation.Join, roomId);
                     }
                     else if (packetId == (int)ClientPackets.leaveRoom)
                     {
                         int roomId = _packet.ReadInt();
-                        EnqueueCurrent(slot => ServerHandle.LeaveRoom(slot, roomId));
+                        return ChangeRoom(RoomOperation.Leave, roomId);
                     }
                 }
+                return Task.CompletedTask;
             }
 
-            private void EnqueueCurrent(Action<Client> action)
+            private Task ChangeRoom(RoomOperation operation, int roomId) =>
+                closed ? Task.CompletedTask : Server.RequestRoomChange(id, this, operation, roomId);
+
+            private Task EnqueueCurrent(Action<Client> action) => Server.AdmitControl(id, this, slot =>
             {
-                ThreadManager.EnqueueAction(() =>
+                var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Server.Rooms.Control.EnqueueAction(() =>
                 {
-                    Client slot = Server.clients[id];
-                    if (!closed && slot.tcp == this) action(slot);
+                    try
+                    {
+                        if (!closed && !Closing && slot.tcp == this)
+                            action(slot);
+                        done.SetResult();
+                    }
+                    catch (Exception error) { done.SetException(error); }
                 });
+                return done.Task;
+            });
+
+            private void EnqueueGameplay(Action<Client> action)
+            {
+                if (Server.clients.TryGetValue(id, out var slot))
+                    EnqueueGameplay(slot, Membership, action);
             }
 
-            private void ReceiveCallback(IAsyncResult _result)
+            internal void EnqueueGameplay(Client slot, RoomMembership? membership, Action<Client> action, bool udp = false)
+            {
+                if (membership == null || Closing) return;
+                bool admitted = membership.Worker.Actions.TryEnqueueGameplay(() =>
+                {
+                    if (!closed && !Retiring && slot.tcp == this &&
+                        ReferenceEquals(Membership, membership))
+                        action(slot);
+                });
+                if (!admitted && !udp) Server.QueueDisconnect(id, this, "worker-gameplay-limit");
+            }
+
+            private async void ReceiveCallback(IAsyncResult _result)
             {
                 try
                 {
@@ -321,20 +371,43 @@ namespace GameServer
                     if (closed) return;
                     if (_byteLength <= 0)
                     {
-                        ThreadManager.EnqueueAction(() => Server.Disconnect(id, this));
+                        if (Environment.GetEnvironmentVariable("TB_TRACE_TEARDOWN") == "1")
+                            Console.WriteLine($"[TCP_EOF] utc={DateTimeOffset.UtcNow:O} slot={id} connection={connectionId}");
+                        Server.QueueDisconnect(id, this);
                         return;
                     }
 
-                    try { frameReader.Feed(receiveBuffer.AsSpan(0, _byteLength), HandleFrame); }
+                    // Only one read per connection. A handoff pauses dispatch of later TCP frames,
+                    // including complete frames already coalesced in this one bounded read buffer.
+                    Task handoff = Task.CompletedTask;
+                    List<byte[]>? following = null;
+                    try
+                    {
+                        frameReader.Feed(receiveBuffer.AsSpan(0, _byteLength), frame =>
+                        {
+                            // Once a frame is deferred, its successors must stay behind it even if
+                            // the handoff completes while Feed is still parsing this read.
+                            if (following == null && handoff.IsCompletedSuccessfully) handoff = HandleFrame(frame);
+                            else (following ??= new()).Add(frame);
+                        });
+                        await handoff.ConfigureAwait(false);
+                        if (following != null)
+                            foreach (var frame in following)
+                            {
+                                if (closed || Closing) return;
+                                await HandleFrame(frame).ConfigureAwait(false);
+                            }
+                    }
                     catch { EventMetrics.Record(ServerEvent.TcpMalformed); throw; }
 
-                    if (!closed) stream.BeginRead(receiveBuffer, 0, Constants.DATA_BUFFER_SIZE, ReceiveCallback, null);
+                    if (!closed && !Closing) stream.BeginRead(receiveBuffer, 0, Constants.DATA_BUFFER_SIZE, ReceiveCallback, null);
                 }
                 catch (Exception _ex)
                 {
                     if (closed) return;
-                    Console.WriteLine($"Loi nhan du lieu tu ID {id}: {_ex}");
-                    ThreadManager.EnqueueAction(() => Server.Disconnect(id, this));
+                    if (Server.ShouldLog(ref lastReadWarning))
+                        Console.Error.WriteLine($"[TCP_READ_ERROR] slot={id}: {_ex.Message}");
+                    Server.QueueDisconnect(id, this);
                 }
             }
         }
@@ -342,18 +415,10 @@ namespace GameServer
         {
             public volatile IPEndPoint? endPoint;
             internal byte[]? ProbeNonce { get; private set; }
-            private readonly int id;
-
-            public UDP(int _id)
-            {
-                id = _id;
-            }
-
             public void Connect(IPEndPoint _endPoint)
             {
                 ProbeNonce = ProtocolV2.NewProbeNonce();
                 endPoint = _endPoint;
-                Console.WriteLine($"[UDP] Client {id} UDP endpoint discovered: {endPoint}");
             }
 
             public void SendData(Packet _packet)

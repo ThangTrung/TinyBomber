@@ -21,9 +21,9 @@ internal sealed class ProcessMetricsSampler : IDisposable
     private Task? worker;
     private int stopped;
 
-    internal ProcessMetricsSampler(Func<ProcessReading>? read = null)
+    internal ProcessMetricsSampler(Func<ProcessReading>? read = null, bool benchmark = false)
     {
-        this.read = read ?? ReadProcess;
+        this.read = read ?? (() => ReadProcess(benchmark));
         logicalProcessors = Environment.ProcessorCount;
     }
 
@@ -90,13 +90,13 @@ internal sealed class ProcessMetricsSampler : IDisposable
         cpu < TimeSpan.Zero || elapsed <= TimeSpan.Zero || processors <= 0
             ? null : 100 * cpu.TotalSeconds / elapsed.TotalSeconds / processors;
 
-    private static ProcessReading ReadProcess()
+    private static ProcessReading ReadProcess(bool benchmark)
     {
         using var process = Process.GetCurrentProcess();
         process.Refresh();
-        var resources = new ProcessResources(process.PrivateMemorySize64, GC.GetTotalMemory(false),
+        var resources = benchmark ? new ProcessResources(process.PrivateMemorySize64, GC.GetTotalMemory(false),
             GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2), process.Threads.Count,
-            OperatingSystem.IsWindows() ? process.HandleCount : null);
+            OperatingSystem.IsWindows() ? process.HandleCount : null) : null;
         return new ProcessReading(process.TotalProcessorTime, process.WorkingSet64, resources);
     }
 

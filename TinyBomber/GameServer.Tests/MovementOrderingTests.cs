@@ -27,6 +27,8 @@ public sealed class MovementOrderingTests
         mover.udp.endPoint = endpoint;
         Assert.True(room.TryAddMember(mover));
         Assert.True(room.TryAddMember(peer));
+        TestHost.Bind(mover, room);
+        TestHost.Bind(peer, room);
         room.StartRound(mover, room.Id, 0, now: 0);
         Assert.Equal(MatchPhase.Playing, room.Phase);
         Array.Clear(room.mapData);
@@ -129,7 +131,7 @@ public sealed class MovementOrderingTests
             room.Id, room.RoundId, 0.08f, 0f, now: 0, moveSeq: high);
         ServerHandle.UdpMovement(mover, new Client.TCP(mover.id), udp, endpoint, token,
             room.Id, room.RoundId, 0.08f, 0f, now: 0, moveSeq: high);
-        ServerHandle.UdpMovement(mover, tcp, new Client.UDP(mover.id), endpoint, token,
+        ServerHandle.UdpMovement(mover, tcp, new Client.UDP(), endpoint, token,
             room.Id, room.RoundId, 0.08f, 0f, now: 0, moveSeq: high);
         ServerHandle.PlayerMovement(mover, room.Id + 1, room.RoundId, 0.08f, 0f, now: 0, moveSeq: high);
         ServerHandle.PlayerMovement(mover, room.Id, room.RoundId + 1, 0.08f, 0f, now: 0, moveSeq: high);
@@ -217,7 +219,7 @@ public sealed class MovementOrderingTests
         {
             bool hadPreviousSlot = Server.clients.TryGetValue(mover.id, out Client? previousSlot);
             Server.clients[mover.id] = mover;
-            try { Server.Disconnect(mover.id, oldTcp); }
+            try { TestHost.Disconnect(mover.id, oldTcp); }
             finally
             {
                 if (hadPreviousSlot) Server.clients[mover.id] = previousSlot!;
@@ -326,8 +328,7 @@ public sealed class MovementOrderingTests
         byte[] ownerToken = mover.tcp.SessionToken!;
         byte[] peerToken = peer.tcp.SessionToken!;
 
-        ThreadManager.Initialize();
-        ThreadManager.ResetStats();
+        TestHost.Pump();
         Server.clients[mover.id] = mover;
         connectionLimit.SetValue(null, 2);
         udpSocketField.SetValue(null, udpSender);
@@ -342,14 +343,14 @@ public sealed class MovementOrderingTests
             using (Packet hello = await ReadFrameAsync(peerStream, cancellation))
                 Assert.Equal((ProtocolV5.Version, peer.id), ProtocolV2.ReadServerHello(hello));
 
-            mover.tcp.AcceptedProtocolVersion = ProtocolV3.Version;
+            mover.tcp.SessionToken = null;
             SendTcp(100, 0.06f);
             SendUdp(100, 0.06f);
-            Assert.Equal(0, ThreadManager.GetWaitingActionCount());
+            Assert.Equal(0, TestHost.Waiting);
             Assert.Equal((0L, 0L), Watermarks);
-            mover.tcp.AcceptedProtocolVersion = ProtocolV5.Version;
+            mover.tcp.SessionToken = ownerToken;
             using (var legacy = ProtocolV2.CreateUdpPlayerMovement(mover.id, ownerToken, room.Id, room.RoundId, 0.06f, 0f))
-                udpDispatch.Invoke(null, new object[] { legacy.ToArray(), endpoint });
+                udpDispatch.Invoke(null, new object[] { legacy.ToArray(), endpoint, udpSender });
             using (var legacy = new Packet((int)ClientPackets.playerMovement))
             {
                 legacy.Write(room.Id);
@@ -359,16 +360,16 @@ public sealed class MovementOrderingTests
                 Seal(legacy);
                 tcpDispatch.Invoke(mover.tcp, new object[] { legacy.ToArray() });
             }
-            Assert.Equal(0, ThreadManager.GetWaitingActionCount());
+            Assert.Equal(0, TestHost.Waiting);
 
             SendMalformed((int)ClientPackets.playerMovementV4, udp: false);
             SendMalformed((int)ClientPackets.udpPlayerMovementV4, udp: true);
-            Assert.Equal(0, ThreadManager.GetWaitingActionCount());
+            Assert.Equal(0, TestHost.Waiting);
             Assert.Equal((0L, 0L), Watermarks);
 
             peer.udp.endPoint = (IPEndPoint)udpPeer.Client.LocalEndPoint!;
             SendUdp(11, 0.06f);
-            ThreadManager.UpdateMain();
+            TestHost.Pump();
             using (var broadcast = ProtocolV4.OpenServerDatagram((await udpPeer.ReceiveAsync(cancellation)).Buffer))
             {
                 var position = ProtocolV4.ReadUdpPlayerPosition(broadcast);
@@ -384,8 +385,8 @@ public sealed class MovementOrderingTests
             SendUdp(11, 0.06f);
             SendTcp(12, 0.12f);
             SendTcp(11, float.NaN);
-            Assert.Equal(4, ThreadManager.GetWaitingActionCount());
-            ThreadManager.UpdateMain();
+            Assert.Equal(4, TestHost.Waiting);
+            TestHost.Pump();
             Assert.Equal((12L, 12L), Watermarks);
             ServerSend.MatchState(room); // FIFO marker detects any extra legacy or v4 movement frames.
             using (Packet broadcast = await ReadFrameAsync(peerStream, cancellation))
@@ -397,7 +398,7 @@ public sealed class MovementOrderingTests
 
             SendUdp(13, 0.60f); // Above the C2 cap.
             SendTcp(14, float.PositiveInfinity);
-            ThreadManager.UpdateMain();
+            TestHost.Pump();
             Assert.Equal((14L, 12L), Watermarks);
             Assert.Equal((0.12f, 0f), Position);
             ServerSend.MatchState(room);
@@ -414,7 +415,7 @@ public sealed class MovementOrderingTests
         {
             mover.tcp.Close();
             peer.tcp.Close();
-            ThreadManager.ResetStats();
+            TestHost.Pump();
             if (hadPreviousSlot) Server.clients[mover.id] = previousSlot!;
             else Server.clients.Remove(mover.id);
             connectionLimit.SetValue(null, previousLimit);
@@ -431,7 +432,7 @@ public sealed class MovementOrderingTests
         {
             using var packet = ProtocolV4.CreateUdpPlayerMovement(mover.id, ownerToken, room.Id, room.RoundId,
                 sequence, x, 0f);
-            udpDispatch.Invoke(null, new object[] { packet.ToArray(), endpoint });
+            udpDispatch.Invoke(null, new object[] { packet.ToArray(), endpoint, udpSender });
         }
 
         void SendMalformed(int packetId, bool udp)
@@ -448,7 +449,7 @@ public sealed class MovementOrderingTests
             if (udp)
             {
                 packet.InsertInt(mover.id);
-                udpDispatch.Invoke(null, new object[] { packet.ToArray(), endpoint });
+                udpDispatch.Invoke(null, new object[] { packet.ToArray(), endpoint, udpSender });
                 return;
             }
             var error = Assert.Throws<TargetInvocationException>(() =>
@@ -517,6 +518,7 @@ public sealed class MovementOrderingTests
     [InlineData(0)] // Original UDP datagram lost
     [InlineData(1)] // Original UDP arrives before TCP
     [InlineData(2)] // TCP arrives before original UDP
+    [InlineData(3)] // Worker rejects the UDP datagram at capacity
     [Trait("Category", "SocketIntegration")]
     public async Task TailRetryAcceptsOnceAndFinalRefreshReachesPeerThatMissedUdp(int arrivalOrder)
     {
@@ -549,8 +551,24 @@ public sealed class MovementOrderingTests
                 Assert.Equal((ProtocolV5.Version, peer.id), ProtocolV2.ReadServerHello(hello));
             peer.udp.endPoint = (IPEndPoint)udpRecipient.Client.LocalEndPoint!;
 
-            if (arrivalOrder == 1) Move(11, 0.08f, viaUdp: true);
-            Move(11, 0.08f);
+            if (arrivalOrder == 3)
+            {
+                var membership = mover.tcp.Membership!;
+                var queue = membership.Worker.Actions;
+                for (int i = 0; i < ThreadManager.GameplayLimit; i++)
+                    Assert.True(queue.TryEnqueueGameplay(() => { }));
+                mover.tcp.EnqueueGameplay(mover, membership, _ => Move(11, 0.08f, viaUdp: true), udp: true);
+                queue.DrainActions();
+                Assert.Equal((0L, 0L), Watermarks);
+                Assert.False(mover.tcp.Closing);
+                mover.tcp.EnqueueGameplay(mover, membership, _ => Move(11, 0.08f));
+                queue.DrainActions();
+            }
+            else
+            {
+                if (arrivalOrder == 1) Move(11, 0.08f, viaUdp: true);
+                Move(11, 0.08f);
+            }
             if (arrivalOrder == 2) Move(11, 0.08f, viaUdp: true);
             // If a stale datagram were incorrectly applied, the subsequent affordable step would fail.
             Move(11, 0.04f, viaUdp: true);
@@ -711,16 +729,15 @@ public sealed class MovementOrderingTests
         long now = Stopwatch.Frequency * ms / 1000;
         if (viaUdp)
             ServerHandle.UdpMovement(mover, mover.tcp, mover.udp, endpoint, mover.tcp.SessionToken!,
-                room.Id, room.RoundId, x, y, now, sequence);
+                room.Id, room.RoundId, x, y, sequence, now);
         else
-            ServerHandle.PlayerMovement(mover, room.Id, room.RoundId, x, y, now, sequence);
+            ServerHandle.PlayerMovement(mover, room.Id, room.RoundId, x, y, sequence, now);
     }
 
     private static void MakeReady(Client slot)
     {
         slot.Username = $"Player {slot.id}";
         slot.UdpConfirmed = true;
-        slot.tcp.AcceptedProtocolVersion = ProtocolV5.Version;
         slot.tcp.SessionToken = ProtocolV2.NewSessionToken();
     }
 }

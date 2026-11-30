@@ -45,22 +45,14 @@ public sealed class MetricsExporterTests
     {
         var sample = Snapshot(42);
         var row = ServerRow(MetricsExporter.FormatServerCsv(sample, 7));
-        string console = MetricsExporter.FormatConsole(sample, 7);
         Assert.Equal(MetricsExporter.ServerCsvHeader.Split(',').Length, ParseCsv(MetricsExporter.FormatServerCsv(sample, 7)).Length);
         Assert.Equal("42", row["sample_id"]);
-        Assert.Contains("sample=42", console);
-        Assert.Contains("connections=3", console);
-        Assert.Contains("ready=2", console);
-        Assert.Contains("queue=4", console);
-        Assert.Contains("dropped=7", console);
         Assert.Equal("3", row["connections"]);
         Assert.Equal("7", row["dropped_snapshots"]);
         Assert.Equal("", row["tick_rate_per_second"]);
-        Assert.Contains("tick/s=N/A", console);
         Assert.Equal("", row["cpu_percent_total_logical_capacity"]);
         var withZeros = sample with { TickRate = 0 };
         Assert.Equal("0", ServerRow(MetricsExporter.FormatServerCsv(withZeros, 0))["tick_rate_per_second"]);
-        Assert.Contains("tick/s=0", MetricsExporter.FormatConsole(withZeros, 0));
         string[] room = ParseCsv(MetricsExporter.FormatRoomCsv(sample, sample.Rooms[0]));
         Assert.Equal(row["sample_id"], room[0]);
         Assert.Equal(row["timestamp_utc"], room[1]);
@@ -89,7 +81,6 @@ public sealed class MetricsExporterTests
             Assert.Equal("0.25", row["process_query_ms"]);
             Assert.Equal(sample.Process.Error, row["process_error"]);
             Assert.Contains("\"lỗi, \"\"ổ đĩa\"\"\r\nchi tiết\"", csv);
-            Assert.Contains("tick/s=29.5", MetricsExporter.FormatConsole(sample, 0));
         }
         finally { CultureInfo.CurrentCulture = original; }
     }
@@ -98,11 +89,14 @@ public sealed class MetricsExporterTests
     public async Task NormalShutdownFlushesClosesAndCreatesSeparateUtf8FilesForEachRun()
     {
         string directory = Path.Combine(Path.GetTempPath(), "TinyBomberMetricsTests_" + Guid.NewGuid().ToString("N"));
-        using var console = new StringWriter();
         try
         {
-            var exporter = new MetricsExporter(directory, console);
-            var first = Snapshot(1, 6);
+            var exporter = new MetricsExporter(directory);
+            var first = Snapshot(1, 6) with
+            {
+                Workers = Array.AsReadOnly(new[] { new WorkerMetrics(0, DateTimeOffset.UtcNow, false, 30, 6, 18, 5, 60, 3,
+                    new TickWindow(Array.AsReadOnly(new[] { 32d, 34d }), 0, 0, 0, 0, 0)) })
+            };
             Assert.True(exporter.TryEnqueue(first));
             Assert.True(exporter.TryEnqueue(first));
             Assert.True(exporter.TryEnqueue(Snapshot(2)));
@@ -114,6 +108,12 @@ public sealed class MetricsExporterTests
             Assert.Equal(2, stop.Status.LastCsvSampleId);
             string[] server = File.ReadAllLines(exporter.ServerCsvPath);
             string[] rooms = File.ReadAllLines(exporter.RoomCsvPath);
+            string[] workers = File.ReadAllLines(exporter.WorkerCsvPath);
+            Assert.Equal(MetricsExporter.WorkerCsvHeader, workers[0]);
+            var worker = workers[0].Split(',').Zip(ParseCsv(workers[1])).ToDictionary(p => p.First, p => p.Second);
+            Assert.Equal("34", worker["tick_interval_p95_ms"]);
+            Assert.Equal("3", worker["gameplay_rejected_total"]);
+            Assert.Equal("5", worker["waiting_actions"]);
             Assert.Equal(3, server.Length);
             Assert.Equal(8, rooms.Length);
             Assert.Equal(MetricsExporter.ServerCsvHeader, server[0]);
@@ -122,13 +122,10 @@ public sealed class MetricsExporterTests
             Assert.Equal(new byte[] { 0xEF, 0xBB, 0xBF }, File.ReadAllBytes(exporter.ServerCsvPath).Take(3));
             using (File.Open(exporter.ServerCsvPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
             using (File.Open(exporter.RoomCsvPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
-            Assert.Contains("rooms_hidden=2", console.ToString());
-            Assert.DoesNotContain("phòng 5 ", console.ToString());
-            Assert.Equal(2, console.ToString().Split("[METRICS] sample=").Length - 1);
-            var nextRun = new MetricsExporter(directory, TextWriter.Null);
+            var nextRun = new MetricsExporter(directory);
             Assert.True((await nextRun.StopAsync()).Completed);
             Assert.NotEqual(exporter.ServerCsvPath, nextRun.ServerCsvPath);
-            Assert.Equal(4, Directory.GetFiles(directory).Length);
+            Assert.Equal(6, Directory.GetFiles(directory).Length);
         }
         finally
         {
@@ -143,19 +140,18 @@ public sealed class MetricsExporterTests
     [Fact]
     public async Task FullQueueDropsNewestWithoutWaitingAndPreservesSampleIdGap()
     {
-        using var console = new BlockingWriter();
-        using var server = new StringWriter();
+        using var server = new BlockingWriter();
         using var rooms = new StringWriter();
-        var exporter = new MetricsExporter("unused", console, () => (server, rooms));
+        var exporter = new MetricsExporter("unused", () => (server, rooms, TextWriter.Null));
         try
         {
             Assert.True(exporter.TryEnqueue(Snapshot(1)));
-            Assert.True(console.Entered.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(server.Entered.Wait(TimeSpan.FromSeconds(5)));
             for (int id = 2; id <= 65; id++) Assert.True(exporter.TryEnqueue(Snapshot(id)));
             Assert.False(exporter.TryEnqueue(Snapshot(66)));
             Assert.Equal(1, exporter.ReadStatus().DroppedSnapshots);
             Assert.Equal(65, exporter.ReadStatus().PendingSnapshots);
-            console.Release.Set();
+            server.Release.Set();
             await WaitUntil(() => exporter.ReadStatus().PendingSnapshots == 0);
             Assert.True(exporter.TryEnqueue(Snapshot(67)));
             var result = await exporter.StopAsync();
@@ -164,11 +160,10 @@ public sealed class MetricsExporterTests
             var ids = lines.Skip(1).Select(row => ServerRow(row)["sample_id"]).ToArray();
             Assert.DoesNotContain("66", ids);
             Assert.Equal("67", ids[^1]);
-            Assert.Contains("dropped=1", console.ToString());
         }
         finally
         {
-            console.Release.Set();
+            server.Release.Set();
             await exporter.StopAsync();
         }
     }
@@ -176,14 +171,13 @@ public sealed class MetricsExporterTests
     [Fact]
     public async Task ShutdownWithBlockedWorkerReportsTimeoutAndOutstandingData()
     {
-        using var console = new BlockingWriter();
-        using var server = new StringWriter();
+        using var server = new BlockingWriter();
         using var rooms = new StringWriter();
-        var exporter = new MetricsExporter("unused", console, () => (server, rooms));
+        var exporter = new MetricsExporter("unused", () => (server, rooms, TextWriter.Null));
         try
         {
             exporter.TryEnqueue(Snapshot());
-            Assert.True(console.Entered.Wait(TimeSpan.FromSeconds(5)));
+            Assert.True(server.Entered.Wait(TimeSpan.FromSeconds(5)));
             exporter.TryEnqueue(Snapshot(2));
             var result = await exporter.StopAsync(TimeSpan.FromMilliseconds(20));
             Assert.False(result.Completed);
@@ -196,30 +190,12 @@ public sealed class MetricsExporterTests
         }
         finally
         {
-            console.Release.Set();
+            server.Release.Set();
             var drained = await exporter.StopAsync();
             Assert.True(drained.Completed);
             Assert.True(drained.Status.CsvFilesClosed);
             Assert.Equal(0, drained.Status.PendingSnapshots);
         }
-    }
-
-    [Fact]
-    public async Task ConsoleFailureLeavesCsvOperational()
-    {
-        using var console = new FailingWriter();
-        using var server = new StringWriter();
-        using var rooms = new StringWriter();
-        var exporter = new MetricsExporter("unused", console, () => (server, rooms));
-        exporter.TryEnqueue(Snapshot());
-        exporter.TryEnqueue(Snapshot(2));
-        var result = await exporter.StopAsync();
-        Assert.True(result.Completed);
-        Assert.Contains("controlled", result.Status.ConsoleError);
-        Assert.Null(result.Status.CsvError);
-        Assert.True(result.Status.CsvFilesClosed);
-        Assert.Equal(2, result.Status.LastCsvSampleId);
-        Assert.Contains("controlled", server.ToString());
     }
 
     [Theory]
@@ -229,7 +205,7 @@ public sealed class MetricsExporterTests
     {
         using var server = new BlockingFinalizationWriter(blockDispose);
         using var rooms = new StringWriter();
-        var exporter = new MetricsExporter("unused", TextWriter.Null, () => (server, rooms));
+        var exporter = new MetricsExporter("unused", () => (server, rooms, TextWriter.Null));
         try
         {
             // Headers also need final flush/close when no snapshot has been queued.
@@ -254,22 +230,17 @@ public sealed class MetricsExporterTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task CsvOpenOrWriteFailureLeavesConsoleOperational(bool failOpen)
+    public async Task CsvOpenOrWriteFailureIsReportedOnShutdown(bool failOpen)
     {
-        using var console = new StringWriter();
         using var server = new FailingWriter();
         using var rooms = new StringWriter();
-        var exporter = new MetricsExporter("unused", console, () =>
-            failOpen ? throw new IOException("controlled open failure") : (server, rooms));
+        var exporter = new MetricsExporter("unused", () =>
+            failOpen ? throw new IOException("controlled open failure") : (server, rooms, TextWriter.Null));
         exporter.TryEnqueue(Snapshot());
         exporter.TryEnqueue(Snapshot(2));
         var result = await exporter.StopAsync();
         Assert.True(result.Completed);
         Assert.Contains("controlled", result.Status.CsvError);
-        Assert.Null(result.Status.ConsoleError);
-        Assert.Equal(2, result.Status.LastConsoleSampleId);
-        Assert.Contains("sample=2", console.ToString());
-        Assert.Contains("csv_error=", console.ToString());
         Assert.Contains("CSV=lỗi", MetricsExporter.FormatStopResult(result));
     }
 
@@ -305,6 +276,7 @@ public sealed class MetricsExporterTests
         internal ManualResetEventSlim Release { get; } = new();
         public override void WriteLine(string? value)
         {
+            if (value == MetricsExporter.ServerCsvHeader) { base.WriteLine(value); return; }
             Entered.Set();
             if (!Release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("controlled block");
             base.WriteLine(value);

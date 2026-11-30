@@ -19,7 +19,7 @@ internal sealed class MovementPath
     internal const float MaxStep = Speed * 0.02f;
     private const float SideStep = 0.07f;
     private const float LaneStep = 0.000004f;
-    private const float MaxDrift = LaneStep * LoadOptions.MaxSeconds * LoadOptions.MaxMovementHz;
+    private const float MaxDrift = LaneStep * LoadOptions.MaxMovementSteps;
     private readonly Position spawn;
     private readonly int xDirection;
     private readonly int yDirection;

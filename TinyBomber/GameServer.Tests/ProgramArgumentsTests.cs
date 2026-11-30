@@ -2,6 +2,21 @@ namespace GameServer.Tests;
 
 public sealed class ProgramArgumentsTests
 {
+    [Theory]
+    [InlineData("1", true)]
+    [InlineData("2", true)]
+    [InlineData("4", true)]
+    [InlineData("8", true)]
+    [InlineData("0", false)]
+    [InlineData("3", false)]
+    public void ValidatesWorkerCountAlongsideConnectionLimit(string value, bool valid)
+    {
+        Assert.Equal(valid, Program.TryParseOptions(["--max-connections", "128", "--workers", value],
+            out int limit, out _, out int workers));
+        if (valid) Assert.Equal((128, int.Parse(value)), (limit, workers));
+        Assert.False(Program.TryParseOptions(["--workers", value, "--workers", value], out _, out _, out _));
+    }
+
     [Fact]
     public void NoArgumentsUsesEightConnections()
     {
