@@ -17,6 +17,13 @@ namespace GameServer
 
         internal static bool TryParseOptions(string[] args, out int maxConnections, out int? dashboardPort)
         {
+            return TryParseOptions(args, out maxConnections, out dashboardPort, out _);
+        }
+
+        internal static bool TryParseOptions(string[] args, out int maxConnections, out int? dashboardPort, out int workers)
+        {
+            workers = 4;
+            bool hasWorkers = false;
             maxConnections = DefaultMaxConnections;
             dashboardPort = null;
             bool hasLimit = false;
@@ -29,6 +36,10 @@ namespace GameServer
                     case "--max-connections" when !hasLimit && value is >= 1 and <= MaxConnectionSlots:
                         maxConnections = value;
                         hasLimit = true;
+                        break;
+                    case "--workers" when !hasWorkers && value is 1 or 2 or 4 or 8:
+                        workers = value;
+                        hasWorkers = true;
                         break;
                     case "--dashboard-port" when dashboardPort == null && value is >= 1 and <= 65535:
                         dashboardPort = value;
@@ -76,10 +87,10 @@ namespace GameServer
 
         static async Task<int> Main(string[] args)
         {
-            if (!TryParseOptions(args, out int maxConnections, out int? dashboardPort))
+            if (!TryParseOptions(args, out int maxConnections, out int? dashboardPort, out int workers))
             {
                 Console.Error.WriteLine(
-                    $"Cách dùng: GameServer [--max-connections <số nguyên từ 1 đến {MaxConnectionSlots}>] [--dashboard-port <1–65535>]. " +
+                    $"Cách dùng: GameServer [--max-connections <số nguyên từ 1 đến {MaxConnectionSlots}>] [--dashboard-port <1–65535>] [--workers <1|2|4|8>]. " +
                     $"Mặc định: {DefaultMaxConnections}.");
                 return 2;
             }
@@ -89,7 +100,7 @@ namespace GameServer
             //TestEncryption();
             Console.WriteLine($"[INFO] MaxConnections = {maxConnections}");
             long started = System.Diagnostics.Stopwatch.GetTimestamp();
-            Server.Start(maxConnections, Constants.PORT);
+            Server.Start(maxConnections, Constants.PORT, workers);
             Monitoring.MonitoringDashboard? dashboard = null;
             try
             {

@@ -195,7 +195,7 @@ public sealed class NetworkMetricsTests(Xunit.Abstractions.ITestOutputHelper out
                 (IPEndPoint)recipient.Client.LocalEndPoint!, null, (sender, Server.Network));
             using var completed = operation.AsyncWaitHandle;
             Assert.True(completed.WaitOne(TimeSpan.FromSeconds(5)));
-            Server.Disconnect(slotId, slot.tcp);
+            TestHost.Disconnect(slotId, slot.tcp);
             var newTcp = slot.tcp;
             var newUdp = slot.udp;
             UdpSocket.SetValue(null, replacement);
@@ -251,7 +251,7 @@ public sealed class NetworkMetricsTests(Xunit.Abstractions.ITestOutputHelper out
             typeof(Client.TCP).GetField("stream", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .SetValue(connection, stream);
             Server.clients.Add(slotId, slot);
-            ThreadManager.Initialize();
+
             var before = Server.Network.ReadTotals();
             try
             {
@@ -262,7 +262,7 @@ public sealed class NetworkMetricsTests(Xunit.Abstractions.ITestOutputHelper out
             }
             finally
             {
-                ThreadManager.UpdateMain();
+                TestHost.Pump();
                 Server.clients.Remove(slotId);
             }
         }

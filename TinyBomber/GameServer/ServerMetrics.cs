@@ -25,6 +25,8 @@ internal sealed record RoomMetrics(
     }
 }
 
+internal sealed record WorkerMetrics(int Id, int ThreadId, DateTimeOffset? SampleUtc, double? TickRate, int Rooms);
+
 internal sealed record ServerMetricsSnapshot(
     DateTimeOffset TimestampUtc, double WindowSeconds, int ConnectedClients, int ReadyClients,
     ReadOnlyCollection<RoomMetrics> Rooms, int WaitingActions, int LargestActionBatch,
@@ -34,6 +36,7 @@ internal sealed record ServerMetricsSnapshot(
     double SnapshotCaptureMs, ProcessMetricsSample? Process, double? ProcessSampleAgeMs,
     NetworkMetricsSnapshot? Network = null, long SampleId = 0, IReadOnlyDictionary<string, long>? Events = null, TransportSample? Transport = null, TickWindow? Timing = null)
 {
+    public IReadOnlyList<WorkerMetrics> Workers { get; init; } = Array.Empty<WorkerMetrics>();
     public int RoomCount => Rooms.Count;
     public int WaitingRooms => Rooms.Count(room => room.Phase == MatchPhase.Waiting);
     public int PlayingRooms => Rooms.Count(room => room.Phase == MatchPhase.Playing);
@@ -134,7 +137,7 @@ internal sealed class ServerMetrics
     internal ServerMetricsSnapshot Publish(long timestamp, DateTimeOffset utc,
         int connectedClients, int readyClients, IEnumerable<RoomMetrics> roomMetrics,
         int waitingActions, long captureStarted, ProcessMetricsSample? process,
-        NetworkMetricsSnapshot? network = null, TransportSample? transport = null)
+        NetworkMetricsSnapshot? network = null, TransportSample? transport = null, long? workerWindow = null)
     {
         double windowSeconds = Stopwatch.GetElapsedTime(windowStart, timestamp).TotalSeconds;
         var copiedRooms = Array.AsReadOnly(roomMetrics.ToArray());
@@ -153,7 +156,7 @@ internal sealed class ServerMetrics
             tickIntervals.Samples == 0 || tickIntervals.Average <= 0
                 ? null : 1000.0 / tickIntervals.Average,
             captureMs, process, process == null ? null :
-                Stopwatch.GetElapsedTime(process.Timestamp, timestamp).TotalMilliseconds, network, ++sampleId, EventMetrics.Capture(), transport, timing);
+                Stopwatch.GetElapsedTime(process.Timestamp, timestamp).TotalMilliseconds, network, workerWindow ?? ++sampleId, workerWindow.HasValue ? null : EventMetrics.Capture(), transport, timing);
         largestBatch = 0;
         successful = failed = 0;
         windowStart = timestamp;

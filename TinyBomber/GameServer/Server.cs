@@ -13,31 +13,12 @@ namespace GameServer
     {
         public static int MaxConnections { get; private set; }
         public static int Port { get; private set; }
-        public static Dictionary<int, Client> clients = new Dictionary<int, Client>();
+        internal static volatile Dictionary<int, Client> clients = new();
 
-        // Lobby membership and room lifecycles are owned by the update thread.
-        private static readonly Dictionary<int, GameLogic> rooms = new();
         private static readonly int finalPositionIdleMs =
             int.TryParse(Environment.GetEnvironmentVariable("TINYBOMBER_FINAL_POSITION_IDLE_MS"), out int delay) &&
             delay is >= 50 and <= 5000 ? delay : GameLogic.DefaultFinalPositionIdleMs;
-        private static int lastRoomId;
-
-        internal static GameLogic CreateRoom()
-        {
-            var room = new GameLogic(checked(++lastRoomId), finalPositionIdleMs);
-            rooms.Add(room.Id, room);
-            return room;
-        }
-
-        internal static GameLogic? FindRoom(int id) => rooms.GetValueOrDefault(id);
-
-        internal static void RemoveFromRoom(Client slot)
-        {
-            if (slot.Room is not GameLogic room) return;
-
-            room.RemoveMember(slot);
-            if (room.Members.Count == 0) rooms.Remove(room.Id);
-        }
+        internal static RoomCoordinator Rooms { get; private set; } = new(1, finalPositionIdleMs);
 
         private static TcpListener tcpListener = null!;
         private static UdpClient udpSocket = null!;
@@ -50,26 +31,34 @@ namespace GameServer
         }
 
         private static readonly object slotLock = new object();
-        private static ServerMetrics metrics = null!;
+        private static volatile ServerMetricsSnapshot? latest;
+        private static volatile string? metricsCaptureError;
+        private static long sampleId;
         private static ProcessMetricsSampler processMetrics = null!;
         private static MetricsExporter exporter = null!;
         internal static MetricsExporterStatus? ExporterStatus => exporter?.ReadStatus();
         internal static MetricsExporterStopResult? LastExporterStopResult { get; private set; }
-        internal static ServerMetricsSnapshot? LatestMetrics => metrics?.Latest;
-        internal static string? MetricsCaptureError => metrics?.CaptureError;
+        internal static ServerMetricsSnapshot? LatestMetrics => latest;
+        internal static string? MetricsCaptureError => metricsCaptureError;
         // One collector for the server process, including late socket completions.
         internal static NetworkMetrics Network { get; } = new();
 
-        public static void Start(int maxConnections, int port) =>
-            Start(maxConnections, IPAddress.Any, port, Constants.UDP_PORT);
+        public static void Start(int maxConnections, int port, int workers = 4) =>
+            Start(maxConnections, IPAddress.Any, port, Constants.UDP_PORT, workers);
 
-        internal static (int TcpPort, int UdpPort) Start(int maxConnections, IPAddress address, int tcpPort, int udpPort)
+        internal static (int TcpPort, int UdpPort) Start(int maxConnections, IPAddress address, int tcpPort, int udpPort, int workers = 4)
         {
-            MaxConnections = maxConnections;
-
             Console.WriteLine("Dang khoi dong may chu Tiny Bomber...");
-            ThreadManager.Initialize();
-            InitializeServerData();
+            if (isRunning) throw new InvalidOperationException("Server already running.");
+            if (workers is not (1 or 2 or 4 or 8)) throw new ArgumentOutOfRangeException(nameof(workers));
+            MaxConnections = maxConnections;
+            stopping = false;
+            latest = null;
+            metricsCaptureError = null;
+            sampleId = 0;
+            Rooms = new RoomCoordinator(workers, finalPositionIdleMs);
+            // Publish the fully populated slot table in one step; late callbacks may still hold the old table.
+            clients = Enumerable.Range(1, maxConnections).ToDictionary(id => id, id => new Client(id));
 
             tcpListener = new TcpListener(address, tcpPort);
             tcpListener.Start();
@@ -91,8 +80,8 @@ namespace GameServer
             int boundUdpPort = ((IPEndPoint)udpSocket.Client.LocalEndPoint!).Port;
             Console.WriteLine($"[THANH CONG] UDP socket da mo tren cong {boundUdpPort}.");
             StartUpdateLoop();
-            tcpListener.BeginAcceptTcpClient(TCPConnectCallback, null);
-            udpSocket.BeginReceive(UDPReceiveCallback, null);
+            tcpListener.BeginAcceptTcpClient(TCPConnectCallback, tcpListener);
+            udpSocket.BeginReceive(UDPReceiveCallback, udpSocket);
             return (Port, boundUdpPort);
         }
 
@@ -102,46 +91,52 @@ namespace GameServer
             byte[]? data = null;
             try
             {
-                data = udpSocket.EndReceive(_result, ref endpoint!);
+                var receiver = (UdpClient)_result.AsyncState!;
+                data = receiver.EndReceive(_result, ref endpoint!);
+                if (receiver != udpSocket || stopping) return;
                 EventMetrics.Record(ServerEvent.UdpDatagramReceived);
                 Network.RecordUdpReceive(data.Length);
             }
-            catch (ObjectDisposedException) when (!isRunning) { return; }
+            catch (ObjectDisposedException) when (!isRunning || stopping || !ReferenceEquals(_result.AsyncState, udpSocket)) { return; }
             catch (SocketException ex)
             {
                 if (isRunning) Console.WriteLine($"[UDP Receive Warning] {ex.Message}");
             }
 
-            if (!isRunning) return;
+            if (!isRunning || stopping) return;
             try
             {
-                udpSocket.BeginReceive(UDPReceiveCallback, null);
+                var receiver = (UdpClient)_result.AsyncState!;
+                receiver.BeginReceive(UDPReceiveCallback, receiver);
             }
-            catch (ObjectDisposedException) when (!isRunning) { return; }
+            catch (ObjectDisposedException) when (!isRunning || stopping || !ReferenceEquals(_result.AsyncState, udpSocket)) { return; }
             catch (SocketException ex)
             {
                 if (isRunning) Console.WriteLine($"[UDP Receive Warning] {ex.Message}");
                 return;
             }
 
-            if (data != null) HandleUdpDatagram(data, endpoint);
+            if (data != null) HandleUdpDatagram(data, endpoint, (UdpClient)_result.AsyncState!);
         }
 
-        private static void HandleUdpDatagram(byte[] data, IPEndPoint endpoint)
+        private static void HandleUdpDatagram(byte[] data, IPEndPoint endpoint, UdpClient receiver)
         {
             if (data.Length <= sizeof(int)) { EventMetrics.Record(ServerEvent.UdpMalformed); return; }
             int slotId = BinaryPrimitives.ReadInt32LittleEndian(data);
             if (slotId < 1 || slotId > MaxConnections) return;
 
+            Client slot;
             Client.TCP connection;
             Client.UDP udp;
             lock (slotLock)
             {
-                Client slot = clients[slotId];
+                if (receiver != udpSocket || !clients.TryGetValue(slotId, out var current)) return;
+                slot = current;
                 connection = slot.tcp;
                 if (connection.socket == null) return;
                 udp = slot.udp;
             }
+            var membership = connection.Membership;
             if (udp.endPoint is IPEndPoint bound && !endpoint.Equals(bound)) return;
 
             try
@@ -152,28 +147,27 @@ namespace GameServer
                 {
                     case ClientPackets.udpRegistration:
                         byte[] token = ProtocolV2.ReadUdpRegistration(packet);
-                        ThreadManager.EnqueueAction(() =>
+                        Rooms.Control.EnqueueAction(() =>
                         {
-                            Client slot = clients[slotId];
-                            if (ServerHandle.RegisterUdp(slot, connection, udp, endpoint, token))
+                            if (!connection.Retiring && ServerHandle.RegisterUdp(slot, connection, udp, endpoint, token))
                                 ServerSend.UdpProbe(slot);
                         });
                         break;
                     case ClientPackets.udpPlayerMovement when !connection.UsesMovementOrdering:
                         var move = ProtocolV2.ReadUdpPlayerMovement(packet);
-                        ThreadManager.EnqueueAction(() => ServerHandle.UdpMovement(clients[slotId], connection, udp,
+                        connection.EnqueueGameplay(slot, membership, current => ServerHandle.UdpMovement(current, connection, udp,
                             endpoint, move.Token, move.RoomId, move.RoundId, move.X, move.Y));
                         break;
                     case ClientPackets.udpPlayerMovementV4 when connection.UsesMovementOrdering:
                         var orderedMove = ProtocolV4.ReadUdpPlayerMovement(packet);
                         EventMetrics.Record(ServerEvent.MoveUdp);
-                        ThreadManager.EnqueueAction(() => ServerHandle.UdpMovement(clients[slotId], connection, udp,
+                        connection.EnqueueGameplay(slot, membership, current => ServerHandle.UdpMovement(current, connection, udp,
                             endpoint, orderedMove.Token, orderedMove.RoomId, orderedMove.RoundId,
                             orderedMove.X, orderedMove.Y, moveSeq: orderedMove.MoveSeq));
                         break;
                     case ClientPackets.udpHealthProbe:
                         var probe = ProtocolV3.ReadUdpHealthProbe(packet);
-                        ThreadManager.EnqueueAction(() => ServerHandle.UdpHealthProbe(clients[slotId], connection, udp,
+                        Rooms.Control.EnqueueAction(() => ServerHandle.UdpHealthProbe(slot, connection, udp,
                             endpoint, probe.Token, probe.Sequence));
                         break;
                 }
@@ -232,36 +226,60 @@ namespace GameServer
                 return;
             }
 
-            metrics = new ServerMetrics(Stopwatch.GetTimestamp());
+            foreach (var worker in Rooms.Workers) worker.Start();
             processMetrics = new ProcessMetricsSampler();
             processMetrics.Start();
             exporter = new MetricsExporter(Path.Combine(AppContext.BaseDirectory, "metrics"));
             isRunning = true;
             updateThread = new Thread(UpdateLoop)
             {
-                Name = "ServerUpdateThread",
-                IsBackground = false
+                Name = "SessionCoordinator",
+                IsBackground = true
             };
             updateThread.Start();
-            Console.WriteLine("[INFO] Server update loop started (30 ticks/sec)");
+            Console.WriteLine($"[INFO] Session coordinator started with {Rooms.Workers.Length} gameplay worker(s) (30 Hz)");
         }
 
         private static void UpdateLoop()
         {
             var dueConnections = new List<(int Id, Client.TCP Connection)>();
             long deadline = Stopwatch.GetTimestamp() + TickPacer.Period;
-            while (isRunning)
+            long window = 0;
+            long requestedAt = Stopwatch.GetTimestamp();
+            bool awaitingSnapshots = false;
+            bool shutdownRequested = false;
+            while (true)
             {
                 long now = Stopwatch.GetTimestamp();
-                metrics.BeginTick(now);
-                UpdateConnections(now, dueConnections);
-                var actions = ThreadManager.DrainActions();
-                long roomStarted = Stopwatch.GetTimestamp();
-                foreach (var room in rooms.Values) room.UpdateRound(roomStarted);
-                double roomMs = Stopwatch.GetElapsedTime(roomStarted).TotalMilliseconds;
-                if (metrics.IsSnapshotDue(Stopwatch.GetTimestamp()))
-                    CaptureMetrics();
-                metrics.EndGameplay(TickPacer.WaitUntil(deadline, actions), roomMs);
+                if (stopping)
+                {
+                    if (!shutdownRequested)
+                    {
+                        shutdownRequested = true;
+                        foreach (var slot in clients.Values)
+                            if (slot.tcp.socket != null) Disconnect(slot.id, slot.tcp);
+                    }
+                }
+                else UpdateConnections(now, dueConnections);
+
+                var batch = Rooms.Control.DrainActions();
+                if (shutdownRequested && clients.Values.All(s => s.tcp.socket == null)) return;
+                // Workers keep ticking independently. Publish available samples even if an owner stalls.
+                var age = Stopwatch.GetElapsedTime(requestedAt, now);
+                if (awaitingSnapshots && (Rooms.Workers.All(w => w.PublishedWindow == window) ||
+                    age >= TimeSpan.FromMilliseconds(200)))
+                {
+                    CaptureMetrics(window);
+                    awaitingSnapshots = false;
+                }
+                if (age >= TimeSpan.FromSeconds(1))
+                {
+                    requestedAt = now;
+                    awaitingSnapshots = true;
+                    window++;
+                    foreach (var worker in Rooms.Workers) worker.RequestSnapshot(window);
+                }
+                TickPacer.WaitUntil(deadline, batch);
                 deadline = TickPacer.Next(deadline, Stopwatch.GetTimestamp());
             }
         }
@@ -288,7 +306,7 @@ namespace GameServer
         internal static void UpdateConnection(int id, Client.TCP connection, long now)
         {
             Client slot = clients[id];
-            if (slot.tcp != connection || connection.socket == null) return;
+            if (slot.tcp != connection || connection.Retiring || connection.socket == null) return;
             if (!slot.IsReady)
             {
                 ExpireHandshake(id, connection, now);
@@ -307,7 +325,7 @@ namespace GameServer
                 Disconnect(id, connection);
         }
 
-        private static void CaptureMetrics()
+        private static void CaptureMetrics(long window)
         {
             try
             {
@@ -316,42 +334,54 @@ namespace GameServer
                 lock (slotLock)
                     connected = clients.Values.Count(slot => slot.tcp.socket != null);
                 int ready = clients.Values.Count(slot => slot.IsReady);
-                var roomMetrics = rooms.Values.Select(RoomMetrics.Capture).ToArray();
-                int waiting = ThreadManager.GetWaitingActionCount();
+                var workers = Rooms.Workers.Select(worker => (worker, sample: worker.Latest)).ToArray();
+                var samples = workers.Select(w => w.sample).OfType<ServerMetricsSnapshot>().ToArray();
+                if (samples.Length == 0) return;
+                var current = samples.Where(s => s.SampleId == window).ToArray();
+                var slowest = (current.Length > 0 ? current : samples).MinBy(sample => sample.TickRate ?? double.MaxValue)!;
+                var roomMetrics = Array.AsReadOnly(samples.SelectMany(sample => sample.Rooms).ToArray());
+                int waiting = Rooms.Control.GetWaitingActionCount() + Rooms.Workers.Sum(w => w.Actions.GetWaitingActionCount());
                 var process = processMetrics.Latest;
                 var network = Network.Capture(Stopwatch.GetTimestamp());
                 var transports = clients.Values.Select(slot => slot.tcp.ReadTransport()).ToArray();
                 var transport = new TransportSample(transports.Sum(t => t.Pending), transports.Max(t => t.HighWater),
                     transports.Sum(t => t.InFlight), transports.Sum(t => t.HeartbeatSamples), transports.Sum(t => t.HeartbeatTotalMs));
-                var snapshot = metrics.Publish(Stopwatch.GetTimestamp(), DateTimeOffset.UtcNow,
-                    connected, ready, roomMetrics, waiting, captureStarted, process, network, transport);
+                // Tick timing describes the slowest sampled worker; each worker keeps its own window.
+                var snapshot = slowest with
+                {
+                    TimestampUtc = DateTimeOffset.UtcNow, SampleId = ++sampleId,
+                    ConnectedClients = connected, ReadyClients = ready, Rooms = roomMetrics, WaitingActions = waiting,
+                    LargestActionBatch = current.Select(s => s.LargestActionBatch).DefaultIfEmpty().Max(),
+                    SuccessfulActions = current.Sum(s => s.SuccessfulActions), FailedActions = current.Sum(s => s.FailedActions),
+                    Network = network, Events = EventMetrics.Capture(), Process = process, Transport = transport,
+                    ProcessSampleAgeMs = process == null ? null : Stopwatch.GetElapsedTime(process.Timestamp).TotalMilliseconds,
+                    Workers = Array.AsReadOnly(workers.Select(w => new WorkerMetrics(w.worker.Id, w.worker.ThreadId,
+                        w.sample?.TimestampUtc, w.sample?.TickRate, w.sample?.RoomCount ?? 0)).ToArray()),
+                    SnapshotCaptureMs = Stopwatch.GetElapsedTime(captureStarted).TotalMilliseconds
+                };
+                latest = snapshot;
+                metricsCaptureError = current.Length == Rooms.Workers.Length ? null :
+                    Rooms.Workers.FirstOrDefault(w => w.CaptureError != null)?.CaptureError ?? "Worker sample overdue";
                 exporter.TryEnqueue(snapshot);
             }
             catch (Exception ex)
             {
                 // Keep the previous snapshot and expose the failure without doing I/O on this thread.
-                metrics.RecordCaptureFailure(ex);
+                metricsCaptureError = $"{ex.GetType().Name}: {ex.Message}";
             }
         }
 
         public static void Shutdown()
         {
             Console.WriteLine("[INFO] Dang tat may chu...");
-            stopping = true;
-            isRunning = false;
-            processMetrics?.Dispose();
-
-            if (updateThread != null && updateThread.IsAlive)
-            {
-                updateThread.Join(5000);
-            }
-
+            lock (slotLock) stopping = true;
             tcpListener?.Stop();
+            if (updateThread != null && !updateThread.Join(TimeSpan.FromSeconds(10)))
+                throw new TimeoutException("Session coordinator did not finish room cleanup.");
+            foreach (var worker in Rooms.Workers) worker.Stop();
+            isRunning = false;
             udpSocket?.Close();
-            Client.TCP[] connections;
-            lock (slotLock)
-                connections = clients.Values.Select(slot => slot.tcp).ToArray();
-            foreach (var connection in connections) connection.Close();
+            processMetrics?.Dispose();
             if (exporter != null)
             {
                 LastExporterStopResult = exporter.StopAsync().GetAwaiter().GetResult();
@@ -366,17 +396,20 @@ namespace GameServer
             TcpClient _client;
             try
             {
-                _client = tcpListener.EndAcceptTcpClient(_result);
+                var listener = (TcpListener)_result.AsyncState!;
+                _client = listener.EndAcceptTcpClient(_result);
+                if (listener != tcpListener || stopping) { _client.Close(); return; }
             }
-            catch (Exception) when (!isRunning)
+            catch (Exception) when (!isRunning || stopping || !ReferenceEquals(_result.AsyncState, tcpListener))
             {
                 return;
             }
             try
             {
-                tcpListener.BeginAcceptTcpClient(TCPConnectCallback, null);
+                var listener = (TcpListener)_result.AsyncState!;
+                listener.BeginAcceptTcpClient(TCPConnectCallback, listener);
             }
-            catch (Exception) when (!isRunning)
+            catch (Exception) when (!isRunning || stopping || !ReferenceEquals(_result.AsyncState, tcpListener))
             {
                 _client.Close();
                 return;
@@ -387,7 +420,7 @@ namespace GameServer
             int slotId = 0;
             lock (slotLock)
             {
-                for (int i = 1; !stopping && i <= MaxConnections; i++)
+                for (int i = 1; !stopping && _result.AsyncState == tcpListener && i <= MaxConnections; i++)
                 {
                     if (clients[i].tcp.socket == null)
                     {
@@ -411,31 +444,43 @@ namespace GameServer
             {
                 if (stopping) return;
                 Console.WriteLine($"TCP setup failed for slot {slotId}: {ex.Message}");
-                ThreadManager.EnqueueAction(() => Disconnect(slotId, connection));
+                Rooms.Control.EnqueueAction(() => Disconnect(slotId, connection));
             }
         }
 
-        public static void Disconnect(int id, Client.TCP connection)
+        internal static Task RequestRoomChange(int id, Client.TCP connection, RoomOperation operation, int roomId)
         {
-            Client slot = clients[id];
+            // Serialize admission with shutdown. Every accepted TCP handoff must complete,
+            // including one arriving just as the coordinator prepares its final drain.
             lock (slotLock)
             {
-                if (slot.tcp != connection) return;
-                slot.Username = null;
-                slot.UdpConfirmed = false;
-                slot.tcp = new Client.TCP(id);
-                slot.udp = new Client.UDP(id);
+                if ((stopping && isRunning) || connection.Retiring ||
+                    !clients.TryGetValue(id, out var slot) || slot.tcp != connection)
+                    return Task.CompletedTask;
+                return Rooms.ChangeRoom(slot, connection, operation, roomId);
             }
-            connection.Close();
-            RemoveFromRoom(slot);
         }
 
-        private static void InitializeServerData()
+        internal static void QueueDisconnect(int id, Client.TCP connection)
         {
-            for (int i = 1; i <= MaxConnections; i++)
-            {
-                clients.Add(i, new Client(i));
-            }
+            if (!connection.Retiring) Rooms.Control.EnqueueAction(() => Disconnect(id, connection));
         }
+
+        internal static void Disconnect(int id, Client.TCP connection)
+        {
+            if (!clients.TryGetValue(id, out var slot)) return;
+            Rooms.Disconnect(slot, connection, () =>
+            {
+                connection.Close();
+                lock (slotLock)
+                {
+                    slot.Username = null;
+                    slot.UdpConfirmed = false;
+                    slot.udp = new Client.UDP(id);
+                    slot.tcp = new Client.TCP(id);
+                }
+            });
+        }
+
     }
 }

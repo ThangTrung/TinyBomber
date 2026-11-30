@@ -5,47 +5,17 @@ using System.Threading;
 
 namespace GameServer
 {
-    public static class ThreadManager
+    internal sealed class ThreadManager
     {
-        // ===== CONSTANTS =====
-        private const int TICKS_PER_SECOND = 30;
-        private const int MS_PER_TICK = 1000 / TICKS_PER_SECOND;
+        private List<Action> actionQueue = new();
+        private List<Action> nextQueue = new();
+        private readonly object queueLock = new();
+        private int totalActionsProcessed;
+        private long frameCount;
+        internal ActionBatchMetrics LastBatchMetrics { get; private set; }
 
-        // ===== FIELDS =====
-        private static List<Action> actionQueue = new List<Action>();   
-        private static List<Action> nextQueue = new List<Action>();        
-        private static object queueLock = new object();                     
-
-        private static bool isInitialized = false;
-        private static int totalActionsProcessed = 0;
-        private static long frameCount = 0;
-        internal static ActionBatchMetrics LastBatchMetrics { get; private set; }
-
-        // ===== THREAD-SAFE INITIALIZATION =====
-        public static void Initialize()
+        public void EnqueueAction(Action action)
         {
-            if (isInitialized)
-            {
-                Console.WriteLine("[WARNING] ThreadManager da khoi dong roi!");
-                return;
-            }
-
-            isInitialized = true;
-            totalActionsProcessed = 0;
-            frameCount = 0;
-
-            Console.WriteLine($"[INFO] ThreadManager initialized - {TICKS_PER_SECOND} ticks/sec ({MS_PER_TICK}ms per frame)");
-        }
-
-        // ===== PUBLIC METHODS =====
-        public static void EnqueueAction(Action action)
-        {
-            if (!isInitialized)
-            {
-                Console.WriteLine("[ERROR] ThreadManager chua duoc khoi dong! Goi Initialize() truoc.");
-                return;
-            }
-
             if (action == null)
             {
                 Console.WriteLine("[WARNING] Trying to enqueue null Action!");
@@ -58,14 +28,14 @@ namespace GameServer
             }
         }
 
-        public static void UpdateMain()
+        public void UpdateMain()
         {
             long started = Stopwatch.GetTimestamp();
             var batch = DrainActions();
             LastBatchMetrics = TickPacer.WaitUntil(started + TickPacer.Period, batch);
         }
 
-        internal static ActionBatchMetrics DrainActions()
+        internal ActionBatchMetrics DrainActions()
         {
             long actionStart = Stopwatch.GetTimestamp();
 
@@ -102,7 +72,7 @@ namespace GameServer
             return LastBatchMetrics = new ActionBatchMetrics(actionMs, 0, actionsThisFrame, succeeded, failed);
         }
 
-        public static int GetPendingActionCount()
+        public int GetPendingActionCount()
         {
             lock (queueLock)
             {
@@ -110,22 +80,22 @@ namespace GameServer
             }
         }
 
-        internal static int GetWaitingActionCount()
+        internal int GetWaitingActionCount()
         {
             lock (queueLock) return nextQueue.Count;
         }
 
-        public static int GetTotalActionsProcessed()
+        public int GetTotalActionsProcessed()
         {
             return totalActionsProcessed;
         }
 
-        public static long GetFrameCount()
+        public long GetFrameCount()
         {
             return frameCount;
         }
 
-        public static void ResetStats()
+        public void ResetStats()
         {
             lock (queueLock)
             {

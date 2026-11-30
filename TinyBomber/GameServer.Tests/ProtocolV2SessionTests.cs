@@ -101,14 +101,13 @@ public sealed class ProtocolV2SessionTests
         createRoom.EncryptPayload();
         byte[] frame = createRoom.ToArray();
 
-        ThreadManager.Initialize();
         Server.clients.Add(slot.id, slot);
         try
         {
             handleFrame.Invoke(first, new object[] { frame });
-            Assert.Equal(1, ThreadManager.GetWaitingActionCount());
+            Assert.Equal(1, TestHost.Waiting);
 
-            Server.Disconnect(slot.id, first);
+            TestHost.Disconnect(slot.id, first);
             var next = slot.tcp;
             Assert.NotSame(first, next);
             ServerHandle.ClientHello(slot, next, ProtocolV5.Version, slot.id, "Replacement", 100);
@@ -118,19 +117,19 @@ public sealed class ProtocolV2SessionTests
             ServerHandle.ConfirmUdp(slot, next, token, slot.udp.ProbeNonce!, 100);
             Assert.True(slot.IsReady);
 
-            ThreadManager.UpdateMain();
+            TestHost.Pump();
 
             Assert.Same(next, slot.tcp);
             Assert.True(slot.IsReady);
             Assert.Null(slot.Room);
 
             handleFrame.Invoke(next, new object[] { frame });
-            ThreadManager.UpdateMain();
+            TestHost.Pump();
             Assert.Contains(slot, Assert.IsType<GameLogic>(slot.Room).Members);
         }
         finally
         {
-            Server.Disconnect(slot.id, slot.tcp);
+            TestHost.Disconnect(slot.id, slot.tcp);
             Server.clients.Remove(slot.id);
         }
     }

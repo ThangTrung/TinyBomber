@@ -15,6 +15,8 @@ public sealed class MovementSpeedTests
     {
         Assert.True(room.TryAddMember(mover));
         Assert.True(room.TryAddMember(peer));
+        TestHost.Bind(mover, room);
+        TestHost.Bind(peer, room);
         room.StartRound(mover, room.Id, 0, now: 0);
         Assert.Equal(MatchPhase.Playing, room.Phase);
         Array.Clear(room.mapData);
@@ -83,8 +85,7 @@ public sealed class MovementSpeedTests
         long appliedAt = At(100);
         var observed = new List<float>();
 
-        ThreadManager.Initialize();
-        ThreadManager.ResetStats();
+        TestHost.Pump();
         try
         {
             EnqueueMovement(0.08f, udp: true);
@@ -93,18 +94,18 @@ public sealed class MovementSpeedTests
             EnqueueMovement(0f, udp: false);
             EnqueueMovement(0.08f, udp: true);
 
-            ThreadManager.UpdateMain();
+            TestHost.Pump();
 
             Assert.Equal(new[] { 0.08f, 0f, 0.08f, 0f, 0f }, observed);
         }
         finally
         {
-            ThreadManager.ResetStats();
+            TestHost.Pump();
         }
 
         void EnqueueMovement(float x, bool udp)
         {
-            ThreadManager.EnqueueAction(() =>
+            mover.tcp.EnqueueGameplay(mover, mover.tcp.Membership, _ =>
             {
                 if (udp)
                     ServerHandle.UdpMovement(mover, mover.tcp, mover.udp, endpoint,
@@ -198,7 +199,7 @@ public sealed class MovementSpeedTests
             Server.clients[mover.id] = mover;
             try
             {
-                Server.Disconnect(mover.id, originalTcp);
+                TestHost.Disconnect(mover.id, originalTcp);
                 Assert.NotSame(originalTcp, mover.tcp);
             }
             finally

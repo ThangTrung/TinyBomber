@@ -38,6 +38,7 @@ internal sealed class MonitoringDashboard : IAsyncDisposable
                     state = sample == null ? "starting" : "running", sampleId = sample?.SampleId,
                     sampleUtc = sample?.TimestampUtc, windowSeconds = sample?.WindowSeconds,
                     metrics = sample == null ? null : Project(sample),
+                    workers = sample?.Workers,
                     rooms = sample?.Rooms.Select(room => new { room.Id, room.RoundId, phase = room.Phase.ToString(),
                         room.Members, room.ReadyClients, room.ActivePlayers, room.AlivePlayers, room.RoundParticipants }),
                     diagnostics = new { observedUtc = DateTimeOffset.UtcNow, captureFailed = captureFailed(),

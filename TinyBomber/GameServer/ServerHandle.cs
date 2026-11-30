@@ -81,64 +81,6 @@ namespace GameServer
         private static bool HasToken(Client.TCP connection, byte[] token) =>
             connection.SessionToken is byte[] expected && CryptographicOperations.FixedTimeEquals(expected, token);
 
-        internal static void CreateRoom(Client slot)
-        {
-            if (!CanEnterRoom(slot)) return;
-            EnterRoom(slot, Server.CreateRoom());
-        }
-
-        internal static void JoinRoom(Client slot, int roomId)
-        {
-            if (!CanEnterRoom(slot)) return;
-
-            GameLogic? room = Server.FindRoom(roomId);
-            if (room == null)
-            {
-                ServerSend.RoomFailure(slot, RoomError.RoomNotFound);
-                return;
-            }
-
-            EnterRoom(slot, room);
-        }
-
-        internal static void LeaveRoom(Client slot, int roomId)
-        {
-            if (slot.Room is not GameLogic room || room.Id != roomId)
-            {
-                ServerSend.RoomFailure(slot, RoomError.RoomMismatch);
-                return;
-            }
-
-            Server.RemoveFromRoom(slot);
-            ServerSend.RoomChanged(slot, 0);
-        }
-
-        private static bool CanEnterRoom(Client slot)
-        {
-            if (!slot.IsReady)
-            {
-                ServerSend.RoomFailure(slot, RoomError.NotReady);
-                return false;
-            }
-
-            if (slot.Room == null) return true;
-
-            ServerSend.RoomFailure(slot, RoomError.AlreadyInRoom);
-            return false;
-        }
-
-        private static void EnterRoom(Client slot, GameLogic room)
-        {
-            if (!room.TryAddMember(slot))
-            {
-                ServerSend.RoomFailure(slot, RoomError.RoomFull);
-                return;
-            }
-
-            ServerSend.RoomChanged(slot, room.Id);
-            ServerSend.MatchState(room);
-        }
-
         public static void PlayerMovement(Client slot, int roomId, int roundId, float x, float y,
             long? now = null, long? moveSeq = null)
         {
