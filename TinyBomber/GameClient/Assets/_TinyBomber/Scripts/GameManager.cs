@@ -56,6 +56,7 @@ public class GameManager : MonoBehaviour
     [SerializeField] private TMP_FontAsset playerLabelFont;
     [SerializeField] private Material playerLabelMaterial;
     [SerializeField] private InGameHud inGameHud;
+    [SerializeField] private RoomLobbyUi roomUi;
 
     private static readonly Color32 LocalLabelColor = new Color32(0xFF, 0xE0, 0x66, 0xFF);
     private static readonly Color32 RemoteLabelColor = new Color32(0xF5, 0xF5, 0xF5, 0xFF);
@@ -75,7 +76,6 @@ public class GameManager : MonoBehaviour
     private int hudRoundId;
     private int readyCount;
     private int winnerId;
-    private RoomLobbyUi roomUi;
     private bool roomRequestPending;
     private string roomError;
     private string connectionStatus = "Nhập địa chỉ server.";
@@ -224,8 +224,11 @@ public class GameManager : MonoBehaviour
 
     private void RefreshMatchUi()
     {
-        roomUi?.Refresh(IsReady, RoomId, roomRequestPending,
-            Client.instance && Client.instance.IsConnecting);
+        int playerId = Client.instance ? Client.instance.myId : 0;
+        bool connecting = Client.instance && Client.instance.IsConnecting;
+        if (roomUi)
+            roomUi.Refresh(IsReady, RoomId, roomRequestPending, connecting, playerId,
+                connectionStatus, roomError, udpHealthWarning);
         if (matchButton)
         {
             matchButton.gameObject.SetActive(RoomId > 0 && phase != MatchPhase.Playing);
@@ -235,10 +238,11 @@ public class GameManager : MonoBehaviour
         SyncInGameHud();
         if (!matchStatus) return;
 
-        if (!IsReady) matchStatus.text = connectionStatus;
-        else if (roomRequestPending) matchStatus.text = RoomId == 0 ? "Đang vào phòng…" : "Đang rời phòng…";
+        matchStatus.gameObject.SetActive(RoomId > 0);
+        if (RoomId == 0) return;
+
+        if (roomRequestPending) matchStatus.text = "Đang rời phòng…";
         else if (roomError != null) matchStatus.text = roomError;
-        else if (RoomId == 0) matchStatus.text = "Tạo phòng hoặc nhập mã";
         else if (phase == MatchPhase.Finished)
         {
             if (winnerId == 0) matchStatus.text = "Hòa!";
@@ -356,7 +360,6 @@ public class GameManager : MonoBehaviour
         if (instance != this) return;
 
         ClearRound();
-        roomUi?.Destroy();
         instance = null;
         if (matchButton) matchButton.onClick.RemoveListener(RequestStartOrReplay);
         if (blastSprite) Destroy(blastSprite);
@@ -378,11 +381,13 @@ public class GameManager : MonoBehaviour
 
     private void Start()
     {
-        if (instance != this || !matchButton || !Client.instance) return;
+        if (instance != this || !Client.instance) return;
 
-        var canvas = matchButton.GetComponentInParent<Canvas>();
-        if (canvas)
-            roomUi = new RoomLobbyUi(canvas.transform, Client.instance, CreateRoom, JoinRoom, LeaveRoom);
+        if (roomUi)
+        {
+            var canvas = matchButton ? matchButton.GetComponentInParent<Canvas>() : roomUi.GetComponentInParent<Canvas>();
+            roomUi.Initialize(canvas ? canvas.transform : null, Client.instance, CreateRoom, JoinRoom, LeaveRoom);
+        }
         RefreshMatchUi();
     }
 
