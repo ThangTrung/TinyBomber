@@ -1,5 +1,6 @@
 ﻿using GameShared;
 using System.Collections.Generic;
+using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -44,6 +45,14 @@ public class GameManager : MonoBehaviour
     [SerializeField] private Text matchStatus;
     [SerializeField] private Button matchButton;
     [SerializeField] private Text matchButtonLabel;
+    [SerializeField] private RuntimeAnimatorController[] pawnControllers = new RuntimeAnimatorController[4];
+    [SerializeField] private TMP_FontAsset playerLabelFont;
+    [SerializeField] private Material playerLabelMaterial;
+
+    private static readonly Color32 LocalLabelColor = new Color32(0xFF, 0xE0, 0x66, 0xFF);
+    private static readonly Color32 RemoteLabelColor = new Color32(0xF5, 0xF5, 0xF5, 0xFF);
+    private readonly Dictionary<int, int> rosterSlots = new Dictionary<int, int>();
+    private readonly List<int> rosterOrder = new List<int>();
 
     private readonly List<GameObject> blasts = new List<GameObject>();
     private readonly HashSet<int> pendingSpawns = new HashSet<int>();
@@ -66,6 +75,8 @@ public class GameManager : MonoBehaviour
     public int RoomId { get; private set; }
     public int ActiveRoundId { get; private set; }
     public bool IsReady { get; private set; }
+    public int GetRosterSlot(int playerId) => rosterSlots.TryGetValue(playerId, out int slot) ? slot : 0;
+    public IReadOnlyList<int> GetRosterSnapshot() => rosterOrder;
     public bool IsPlaying => phase == MatchPhase.Playing &&
         ActiveRoundId > 0 && ActiveRoundId == displayedRoundId;
     public bool CanControl => IsPlaying && !roomRequestPending && terrain != null && pendingSpawns.Count == 0 &&
@@ -168,6 +179,13 @@ public class GameManager : MonoBehaviour
 
         ClearRound();
         ActiveRoundId = roundId;
+        for (int i = 0; i < roster.Length; i++)
+        {
+            int playerId = roster[i];
+            if (rosterSlots.ContainsKey(playerId)) continue;
+            rosterSlots[playerId] = i < 4 ? i : 0;
+            rosterOrder.Add(playerId);
+        }
         pendingSpawns.UnionWith(roster);
         RefreshMatchUi();
     }
@@ -315,19 +333,46 @@ public class GameManager : MonoBehaviour
     {
         if (!pendingSpawns.Remove(_id)) return;
 
-        GameObject _player;
-        if (_id == Client.instance.myId)
-        {
-            _player = Instantiate(localPlayerPrefab, _position, Quaternion.identity);
-        }
-        else
-        {
-            _player = Instantiate(playerPrefab, _position, Quaternion.identity);
-        }
+        bool isLocal = _id == Client.instance.myId;
+        GameObject _player = Instantiate(isLocal ? localPlayerPrefab : playerPrefab, _position, Quaternion.identity);
+        ApplyPawnController(_player, _id);
+        AttachPlayerLabel(_player, _id, isLocal);
 
         players.Add(_id, _player);
         bombUps.SpawnPlayer(_id);
-        if (IsPlaying && _id != Client.instance.myId) ApplyStoredPeerPosition(_id, _player);
+        if (IsPlaying && !isLocal) ApplyStoredPeerPosition(_id, _player);
+    }
+
+    private void ApplyPawnController(GameObject player, int playerId)
+    {
+        if (!player.TryGetComponent(out Animator animator) || pawnControllers == null || pawnControllers.Length == 0)
+            return;
+
+        int slot = GetRosterSlot(playerId);
+        int index = (uint)slot < (uint)pawnControllers.Length ? slot : 0;
+        if (!pawnControllers[index]) return;
+
+        animator.runtimeAnimatorController = pawnControllers[index];
+        animator.SetBool("IsMoving", false);
+    }
+
+    private void AttachPlayerLabel(GameObject player, int playerId, bool isLocal)
+    {
+        var labelObj = new GameObject("PlayerLabel");
+        labelObj.transform.SetParent(player.transform, false);
+        labelObj.transform.localPosition = new Vector3(0f, 0.85f, 0f);
+
+        var label = labelObj.AddComponent<TextMeshPro>();
+        if (playerLabelFont) label.font = playerLabelFont;
+        if (playerLabelMaterial) label.fontSharedMaterial = playerLabelMaterial;
+        label.text = isLocal ? "YOU" : $"P{playerId}";
+        label.fontSize = 3.2f;
+        label.alignment = TextAlignmentOptions.Center;
+        label.color = isLocal ? LocalLabelColor : RemoteLabelColor;
+        label.enableWordWrapping = false;
+        label.raycastTarget = false;
+        label.sortingOrder = 15;
+        label.rectTransform.sizeDelta = new Vector2(2f, 0.6f);
     }
 
     public static void RemovePlayer(int id)
@@ -365,6 +410,8 @@ public class GameManager : MonoBehaviour
         movementOrdering.Reset();
         movementResolver?.Reset();
         ActiveRoundId = 0;
+        rosterSlots.Clear();
+        rosterOrder.Clear();
         pendingSpawns.Clear();
         terrain = null;
         ClearBombs();

@@ -1,0 +1,15 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!221 &22100000
+AnimatorOverrideController:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_Name: PawnRed
+  m_Controller: {fileID: 9100000, guid: d1cf203ed1c829141854d2e8fd2b9557, type: 2}
+  m_Clips:
+  - m_OriginalClip: {fileID: 7400000, guid: 72b8312e3aea223418ac62e0f8a0c733, type: 2}
+    m_OverrideClip: {fileID: 7400000, guid: 38fcbcee064e2644a8ff47b713957998, type: 2}
+  - m_OriginalClip: {fileID: 7400000, guid: c73e3a63be5c2a64199237634b43f2c1, type: 2}
+    m_OverrideClip: {fileID: 7400000, guid: cc8840733dab7bb4f80d49025f3184da, type: 2}
