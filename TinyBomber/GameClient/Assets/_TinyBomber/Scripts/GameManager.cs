@@ -46,6 +46,8 @@ public class GameManager : MonoBehaviour
     }
 
     public GameObject bombPrefab;
+    [SerializeField] private GameObject blastPrefab;
+    private const float BlastDurationSeconds = 0.45f;
     private readonly Dictionary<Vector2Int, GameObject> bombs = new Dictionary<Vector2Int, GameObject>();
     [SerializeField] private Text matchStatus;
     [SerializeField] private Button matchButton;
@@ -261,14 +263,29 @@ public class GameManager : MonoBehaviour
             inGameHud.Hide();
             return;
         }
-        if (hudRoundId == ActiveRoundId) return;
 
-        hudRoundId = ActiveRoundId;
         int localId = Client.instance ? Client.instance.myId : 0;
-        inGameHud.ShowRoster(GetRosterSnapshot(), GetRosterSlot, localId, GetPlayerBombCapacity);
+        if (hudRoundId != ActiveRoundId)
+        {
+            hudRoundId = ActiveRoundId;
+            inGameHud.ShowRoster(GetRosterSnapshot(), GetRosterSlot, localId, GetPlayerBombCapacity);
+            foreach (int playerId in rosterOrder)
+                if (!players.ContainsKey(playerId) && !pendingSpawns.Contains(playerId))
+                    inGameHud.SetPlayerAlive(playerId, false, "Đã bị loại");
+        }
+
+        UpdateMatchBanner(localId);
+    }
+
+    private void UpdateMatchBanner(int localId)
+    {
+        if (!inGameHud) return;
+        int aliveCount = 0;
         foreach (int playerId in rosterOrder)
-            if (!players.ContainsKey(playerId) && !pendingSpawns.Contains(playerId))
-                inGameHud.SetPlayerAlive(playerId, false, "Đã bị loại");
+            if (players.ContainsKey(playerId) || pendingSpawns.Contains(playerId))
+                aliveCount++;
+        int roundId = ActiveRoundId > 0 ? ActiveRoundId : displayedRoundId;
+        inGameHud.SetMatchBanner(roundId, phase, aliveCount, rosterOrder.Count, winnerId, localId);
     }
 
     private int GetPlayerBombCapacity(int playerId) =>
@@ -309,20 +326,28 @@ public class GameManager : MonoBehaviour
             softBlocks.Remove(cell);
             Destroy(block);
         }
-        if (!blastSprite)
-            blastSprite = Sprite.Create(Texture2D.whiteTexture, new Rect(0, 0, 1, 1), new Vector2(0.5f, 0.5f), 1f);
         blasts.RemoveAll(flash => !flash);
+        if (!blastPrefab && !blastSprite)
+            blastSprite = Sprite.Create(Texture2D.whiteTexture, new Rect(0, 0, 1, 1), new Vector2(0.5f, 0.5f), 1f);
         foreach (var cell in affected)
         {
-            var flash = new GameObject("Blast");
-            flash.transform.SetParent(transform, true);
-            flash.transform.position = CellCenter(cell);
-            var sprite = flash.AddComponent<SpriteRenderer>();
-            sprite.sprite = blastSprite;
-            sprite.color = new Color(1f, 0.55f, 0.12f, 0.75f);
-            sprite.sortingOrder = 100;
+            GameObject flash;
+            if (blastPrefab)
+            {
+                flash = Instantiate(blastPrefab, CellCenter(cell), Quaternion.identity, transform);
+            }
+            else
+            {
+                flash = new GameObject("Blast");
+                flash.transform.SetParent(transform, true);
+                flash.transform.position = CellCenter(cell);
+                var sprite = flash.AddComponent<SpriteRenderer>();
+                sprite.sprite = blastSprite;
+                sprite.color = new Color(1f, 0.55f, 0.12f, 0.75f);
+                sprite.sortingOrder = 10;
+            }
             blasts.Add(flash);
-            Destroy(flash, 0.2f);
+            Destroy(flash, blastPrefab ? BlastDurationSeconds : 0.2f);
         }
     }
 
@@ -422,12 +447,14 @@ public class GameManager : MonoBehaviour
             if (instance.rosterSlots.ContainsKey(id) && instance.inGameHud)
                 instance.inGameHud.SetPlayerAlive(id, false, reasonLabel);
         }
-        if (!players.TryGetValue(id, out var player)) return;
-        players.Remove(id);
-        if (player != null)
+        if (players.TryGetValue(id, out var player))
         {
-            player.SetActive(false);
-            Destroy(player);
+            players.Remove(id);
+            if (player != null)
+            {
+                player.SetActive(false);
+                Destroy(player);
+            }
         }
         if (instance) instance.RefreshMatchUi();
     }

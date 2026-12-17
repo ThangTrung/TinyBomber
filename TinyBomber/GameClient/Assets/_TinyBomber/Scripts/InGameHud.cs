@@ -24,6 +24,7 @@ public class InGameHud : MonoBehaviour
 
     [SerializeField] private PlayerCardView[] cards = new PlayerCardView[Constants.MAX_PLAYERS];
     [SerializeField] private TMP_Text pingText;
+    [SerializeField] private TMP_Text matchBannerText;
 
     private readonly Dictionary<int, int> playerToSlot = new Dictionary<int, int>(Constants.MAX_PLAYERS);
     private Client subscribedClient;
@@ -93,6 +94,23 @@ public class InGameHud : MonoBehaviour
     {
         if (!pingText) return;
         pingText.text = pingMs.HasValue ? $"Ping: {pingMs.Value} ms" : "Ping: --";
+    }
+
+    public void SetMatchBanner(int roundId, MatchPhase phase, int aliveCount, int totalCount,
+        int winnerId, int localPlayerId)
+    {
+        if (!matchBannerText) return;
+        if (phase == MatchPhase.Finished)
+        {
+            string outcome = winnerId == 0
+                ? "Hòa!"
+                : winnerId == localPlayerId
+                    ? "Bạn thắng!"
+                    : $"P{winnerId} thắng!";
+            matchBannerText.text = $"Ván {roundId}  •  {outcome}";
+            return;
+        }
+        matchBannerText.text = $"Ván {roundId}  •  Còn sống: {aliveCount}/{totalCount}";
     }
 
     private void SyncPingSubscription()
