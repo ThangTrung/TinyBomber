@@ -1,4 +1,5 @@
 using System;
+using GameShared;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
@@ -6,10 +7,15 @@ using UnityEngine.UI;
 public sealed class RoomLobbyUi : MonoBehaviour
 {
     private const string DefaultConnectionPrompt = "Nhập địa chỉ server.";
+    private static readonly Color32 PrimaryTextColor = new Color32(0x2B, 0x1D, 0x14, 0xFF);
     private static readonly Color32 InfoColor = new Color32(0x3B, 0x2A, 0x1E, 0xFF);
     private static readonly Color32 ProgressColor = new Color32(0x8A, 0x52, 0x00, 0xFF);
     private static readonly Color32 ErrorColor = new Color32(0xB0, 0x1C, 0x1C, 0xFF);
     private static readonly Color32 WarningColor = new Color32(0x9A, 0x48, 0x00, 0xFF);
+    private static readonly Color32 WinColor = new Color32(0x1E, 0x7A, 0x34, 0xFF);
+    private static readonly Color32 InGameProgressColor = new Color32(0xFF, 0xE0, 0x66, 0xFF);
+    private static readonly Color32 InGameErrorColor = new Color32(0xFF, 0x6B, 0x6B, 0xFF);
+    private static readonly Color32 InGameWarningColor = new Color32(0xFF, 0xD1, 0x66, 0xFF);
 
     [Header("Backdrop")]
     [SerializeField] private GameObject overlayBackdrop;
@@ -29,19 +35,39 @@ public sealed class RoomLobbyUi : MonoBehaviour
     [SerializeField] private TMP_Text lobbyStatusText;
     [SerializeField] private Button changeServerButton;
 
+    [Header("Room Waiting Panel")]
+    [SerializeField] private GameObject roomWaitingPanel;
+    [SerializeField] private TMP_Text waitingTitleText;
+    [SerializeField] private TMP_Text roomInfoText;
+    [SerializeField] private TMP_Text readyStatusText;
+    [SerializeField] private TMP_Text waitingFeedbackText;
+    [SerializeField] private Button startButton;
+    [SerializeField] private Button waitingLeaveButton;
+
+    [Header("In-Game Room Bar")]
+    [SerializeField] private GameObject inGameRoomBar;
+    [SerializeField] private TMP_Text inGameRoomCodeText;
+    [SerializeField] private Button inGameLeaveButton;
+    [SerializeField] private TMP_Text inGameFeedbackText;
+
+    [Header("Finished Overlay")]
+    [SerializeField] private GameObject finishedOverlay;
+    [SerializeField] private TMP_Text finishedTitleText;
+    [SerializeField] private TMP_Text outcomeText;
+    [SerializeField] private TMP_Text finishedInfoText;
+    [SerializeField] private TMP_Text finishedFeedbackText;
+    [SerializeField] private Button replayButton;
+    [SerializeField] private Button finishedLeaveButton;
+
     private Client client;
     private Action onCreate;
     private Action<string> onJoin;
     private Action onLeave;
+    private Action onStartOrReplay;
     private bool initialized;
     private string lastConnectAddress;
 
-    // Temporary M9.B2 room controls until the in-room panel replaces DefaultControls.
-    private GameObject roomControls;
-    private Button leaveButton;
-    private Text roomCode;
-
-    public void Initialize(Transform canvas, Client targetClient, Action create, Action<string> join, Action leave)
+    public void Initialize(Client targetClient, Action create, Action<string> join, Action leave, Action startOrReplay)
     {
         if (initialized) return;
         initialized = true;
@@ -50,6 +76,7 @@ public sealed class RoomLobbyUi : MonoBehaviour
         onCreate = create;
         onJoin = join;
         onLeave = leave;
+        onStartOrReplay = startOrReplay;
 
         if (addressInput)
         {
@@ -67,20 +94,30 @@ public sealed class RoomLobbyUi : MonoBehaviour
         if (createButton) createButton.onClick.AddListener(HandleCreateClicked);
         if (joinButton) joinButton.onClick.AddListener(HandleJoinClicked);
         if (changeServerButton) changeServerButton.onClick.AddListener(HandleChangeServerClicked);
-
-        if (canvas) CreateTemporaryRoomControls(canvas);
+        if (startButton) startButton.onClick.AddListener(HandleStartOrReplayClicked);
+        if (waitingLeaveButton) waitingLeaveButton.onClick.AddListener(HandleLeaveClicked);
+        if (inGameLeaveButton) inGameLeaveButton.onClick.AddListener(HandleLeaveClicked);
+        if (replayButton) replayButton.onClick.AddListener(HandleStartOrReplayClicked);
+        if (finishedLeaveButton) finishedLeaveButton.onClick.AddListener(HandleLeaveClicked);
     }
 
-    public void Refresh(bool connected, int roomId, bool requestPending, bool connecting, int playerId,
-        string connectionStatus, string roomError, string udpHealthWarning)
+    public void Refresh(bool connected, int roomId, MatchPhase phase, bool hasRoster, int roundId,
+        int readyCount, int winnerId, bool canRequestStart, bool requestPending, bool connecting,
+        int playerId, string connectionStatus, string roomError, string udpHealthWarning)
     {
-        bool inRoom = roomId > 0;
+        bool inRoom = connected && roomId > 0;
         bool showConnect = !connected;
         bool showLobby = connected && !inRoom;
+        bool showWaiting = inRoom && (phase == MatchPhase.Waiting || (phase == MatchPhase.Playing && !hasRoster));
+        bool showInGame = inRoom && phase == MatchPhase.Playing && hasRoster;
+        bool showFinished = inRoom && phase == MatchPhase.Finished;
 
-        if (overlayBackdrop) overlayBackdrop.SetActive(showConnect || showLobby);
+        if (overlayBackdrop) overlayBackdrop.SetActive(showConnect || showLobby || showWaiting || showFinished);
         if (connectPanel) connectPanel.SetActive(showConnect);
         if (lobbyPanel) lobbyPanel.SetActive(showLobby);
+        if (roomWaitingPanel) roomWaitingPanel.SetActive(showWaiting);
+        if (inGameRoomBar) inGameRoomBar.SetActive(showInGame);
+        if (finishedOverlay) finishedOverlay.SetActive(showFinished);
 
         if (addressInput) addressInput.interactable = !connecting;
         if (connectButton) connectButton.interactable = !connecting;
@@ -105,35 +142,67 @@ public sealed class RoomLobbyUi : MonoBehaviour
         if (changeServerButton) changeServerButton.interactable = lobbyInteractive;
         if (joinButton) joinButton.interactable = lobbyInteractive;
         if (roomCodeInput) roomCodeInput.interactable = lobbyInteractive;
-        if (lobbyStatusText)
+        ApplyFeedback(lobbyStatusText, requestPending, "Đang vào phòng…", roomError, udpHealthWarning,
+            ProgressColor, ErrorColor, WarningColor, InfoColor);
+
+        if (showWaiting)
         {
-            if (requestPending)
+            bool waitingPhase = phase == MatchPhase.Waiting;
+            if (waitingTitleText) waitingTitleText.text = waitingPhase ? "PHÒNG CHỜ" : "ĐANG DIỄN RA";
+            if (roomInfoText) roomInfoText.text = $"Mã phòng: {roomId}  •  Người chơi: P{playerId}";
+            if (readyStatusText)
             {
-                lobbyStatusText.text = "Đang vào phòng…";
-                lobbyStatusText.color = ProgressColor;
+                readyStatusText.text = waitingPhase
+                    ? (readyCount < 2
+                        ? $"Sẵn sàng: {readyCount}/{Constants.MAX_PLAYERS}\nCần ít nhất 2 người để bắt đầu"
+                        : $"Sẵn sàng: {readyCount}/{Constants.MAX_PLAYERS}")
+                    : "Trận đấu đang diễn ra — Chờ ván sau…";
             }
-            else if (!string.IsNullOrEmpty(roomError))
+            ApplyFeedback(waitingFeedbackText, requestPending, "Đang rời phòng…", roomError, udpHealthWarning,
+                ProgressColor, ErrorColor, WarningColor, InfoColor);
+            if (startButton)
             {
-                lobbyStatusText.text = string.IsNullOrEmpty(udpHealthWarning)
-                    ? roomError
-                    : $"{roomError}\n{udpHealthWarning}";
-                lobbyStatusText.color = ErrorColor;
+                startButton.gameObject.SetActive(waitingPhase);
+                startButton.interactable = canRequestStart;
             }
-            else if (!string.IsNullOrEmpty(udpHealthWarning))
-            {
-                lobbyStatusText.text = udpHealthWarning;
-                lobbyStatusText.color = WarningColor;
-            }
-            else
-            {
-                lobbyStatusText.text = string.Empty;
-                lobbyStatusText.color = InfoColor;
-            }
+            if (waitingLeaveButton) waitingLeaveButton.interactable = !requestPending;
         }
 
-        if (roomControls) roomControls.SetActive(connected && inRoom);
-        if (leaveButton) leaveButton.interactable = !requestPending;
-        if (roomCode) roomCode.text = $"Mã phòng: {roomId}";
+        if (showInGame)
+        {
+            if (inGameRoomCodeText) inGameRoomCodeText.text = $"Phòng #{roomId}";
+            if (inGameLeaveButton) inGameLeaveButton.interactable = !requestPending;
+            ApplyFeedback(inGameFeedbackText, requestPending, "Đang rời phòng…", roomError, udpHealthWarning,
+                InGameProgressColor, InGameErrorColor, InGameWarningColor, InGameProgressColor);
+        }
+
+        if (showFinished)
+        {
+            if (finishedTitleText) finishedTitleText.text = $"KẾT THÚC VÁN {roundId}";
+            if (outcomeText)
+            {
+                if (winnerId == 0)
+                {
+                    outcomeText.text = "Hòa!";
+                    outcomeText.color = InfoColor;
+                }
+                else if (hasRoster && winnerId == playerId)
+                {
+                    outcomeText.text = "Bạn thắng!";
+                    outcomeText.color = WinColor;
+                }
+                else
+                {
+                    outcomeText.text = $"P{winnerId} thắng!";
+                    outcomeText.color = PrimaryTextColor;
+                }
+            }
+            if (finishedInfoText) finishedInfoText.text = $"Mã phòng: {roomId}  •  Sẵn sàng: {readyCount}/{Constants.MAX_PLAYERS}";
+            ApplyFeedback(finishedFeedbackText, requestPending, "Đang rời phòng…", roomError, udpHealthWarning,
+                ProgressColor, ErrorColor, WarningColor, InfoColor);
+            if (replayButton) replayButton.interactable = canRequestStart;
+            if (finishedLeaveButton) finishedLeaveButton.interactable = !requestPending;
+        }
     }
 
     private void OnDestroy()
@@ -142,8 +211,40 @@ public sealed class RoomLobbyUi : MonoBehaviour
         if (createButton) createButton.onClick.RemoveListener(HandleCreateClicked);
         if (joinButton) joinButton.onClick.RemoveListener(HandleJoinClicked);
         if (changeServerButton) changeServerButton.onClick.RemoveListener(HandleChangeServerClicked);
-        if (leaveButton) leaveButton.onClick.RemoveListener(HandleLeaveClicked);
-        if (roomControls) Destroy(roomControls);
+        if (startButton) startButton.onClick.RemoveListener(HandleStartOrReplayClicked);
+        if (waitingLeaveButton) waitingLeaveButton.onClick.RemoveListener(HandleLeaveClicked);
+        if (inGameLeaveButton) inGameLeaveButton.onClick.RemoveListener(HandleLeaveClicked);
+        if (replayButton) replayButton.onClick.RemoveListener(HandleStartOrReplayClicked);
+        if (finishedLeaveButton) finishedLeaveButton.onClick.RemoveListener(HandleLeaveClicked);
+    }
+
+    private static void ApplyFeedback(TMP_Text label, bool requestPending, string pendingText,
+        string roomError, string udpHealthWarning, Color32 progressColor, Color32 errorColor,
+        Color32 warningColor, Color32 idleColor)
+    {
+        if (!label) return;
+        if (requestPending)
+        {
+            label.text = pendingText;
+            label.color = progressColor;
+        }
+        else if (!string.IsNullOrEmpty(roomError))
+        {
+            label.text = string.IsNullOrEmpty(udpHealthWarning)
+                ? roomError
+                : $"{roomError}\n{udpHealthWarning}";
+            label.color = errorColor;
+        }
+        else if (!string.IsNullOrEmpty(udpHealthWarning))
+        {
+            label.text = udpHealthWarning;
+            label.color = warningColor;
+        }
+        else
+        {
+            label.text = string.Empty;
+            label.color = idleColor;
+        }
     }
 
     private void HandleConnectClicked()
@@ -165,40 +266,5 @@ public sealed class RoomLobbyUi : MonoBehaviour
 
     private void HandleLeaveClicked() => onLeave?.Invoke();
 
-    private void CreateTemporaryRoomControls(Transform canvas)
-    {
-        roomControls = new GameObject("Room Controls", typeof(RectTransform));
-        Place(roomControls, canvas, 16, -68, 320, 90);
-        leaveButton = AddButton("Rời phòng", roomControls.transform, 172, 0, 128);
-        leaveButton.onClick.AddListener(HandleLeaveClicked);
-
-        var label = DefaultControls.CreateText(default);
-        label.name = "Room Code";
-        Place(label, roomControls.transform, 0, -48, 320, 36);
-        roomCode = label.GetComponent<Text>();
-        roomCode.color = Color.white;
-        roomCode.fontSize = 20;
-        roomCode.alignment = TextAnchor.MiddleLeft;
-        roomCode.raycastTarget = false;
-    }
-
-    private static Button AddButton(string caption, Transform parent, float x, float y, float width)
-    {
-        var control = DefaultControls.CreateButton(default);
-        control.name = caption;
-        Place(control, parent, x, y, width, 40);
-        var label = control.GetComponentInChildren<Text>();
-        label.text = caption;
-        label.fontSize = 18;
-        return control.GetComponent<Button>();
-    }
-
-    private static void Place(GameObject control, Transform parent, float x, float y, float width, float height)
-    {
-        var rect = (RectTransform)control.transform;
-        rect.SetParent(parent, false);
-        rect.anchorMin = rect.anchorMax = rect.pivot = new Vector2(0, 1);
-        rect.anchoredPosition = new Vector2(x, y);
-        rect.sizeDelta = new Vector2(width, height);
-    }
+    private void HandleStartOrReplayClicked() => onStartOrReplay?.Invoke();
 }

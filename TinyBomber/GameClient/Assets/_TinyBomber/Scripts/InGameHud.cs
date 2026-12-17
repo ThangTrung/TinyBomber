@@ -3,11 +3,11 @@ using System.Collections.Generic;
 using GameShared;
 using TMPro;
 using UnityEngine;
+using UnityEngine.UI;
 
 public class InGameHud : MonoBehaviour
 {
-    private const float AliveAlpha = 1f;
-    private const float EliminatedAlpha = 0.55f;
+    private const float EliminatedBrightness = 0.58f;
     private static readonly Color32 AliveStatusColor = new Color32(0x7C, 0xFF, 0x9B, 0xFF);
     private static readonly Color32 EliminatedStatusColor = new Color32(0xFF, 0x6B, 0x6B, 0xFF);
 
@@ -27,6 +27,8 @@ public class InGameHud : MonoBehaviour
     [SerializeField] private TMP_Text matchBannerText;
 
     private readonly Dictionary<int, int> playerToSlot = new Dictionary<int, int>(Constants.MAX_PLAYERS);
+    private readonly Dictionary<PlayerCardView, (Graphic graphic, Color baseColor)[]> cardGraphics =
+        new Dictionary<PlayerCardView, (Graphic graphic, Color baseColor)[]>(Constants.MAX_PLAYERS);
     private Client subscribedClient;
 
     private void OnEnable()
@@ -135,16 +137,44 @@ public class InGameHud : MonoBehaviour
         subscribedClient = null;
     }
 
-    private static void ApplyAliveState(PlayerCardView card, bool isAlive, string reasonLabel)
+    private void ApplyAliveState(PlayerCardView card, bool isAlive, string reasonLabel)
     {
         if (card == null) return;
-        if (card.canvasGroup) card.canvasGroup.alpha = isAlive ? AliveAlpha : EliminatedAlpha;
+        if (card.canvasGroup) card.canvasGroup.alpha = 1f;
+        ApplyCardBrightness(card, isAlive);
         if (!card.statusText) return;
 
         card.statusText.text = isAlive
             ? (string.IsNullOrEmpty(reasonLabel) ? "Còn sống" : reasonLabel)
             : (string.IsNullOrEmpty(reasonLabel) ? "Đã bị loại" : reasonLabel);
         card.statusText.color = isAlive ? AliveStatusColor : EliminatedStatusColor;
+    }
+
+    private void ApplyCardBrightness(PlayerCardView card, bool isAlive)
+    {
+        if (!card.root) return;
+        if (!cardGraphics.TryGetValue(card, out var entries))
+        {
+            Graphic[] found = card.root.GetComponentsInChildren<Graphic>(true);
+            var list = new List<(Graphic, Color)>(found.Length);
+            for (int i = 0; i < found.Length; i++)
+            {
+                Graphic g = found[i];
+                if (!g || g == card.statusText) continue;
+                list.Add((g, g.color));
+            }
+            entries = list.ToArray();
+            cardGraphics[card] = entries;
+        }
+
+        for (int i = 0; i < entries.Length; i++)
+        {
+            (Graphic g, Color c) = entries[i];
+            if (!g) continue;
+            g.color = isAlive
+                ? c
+                : new Color(c.r * EliminatedBrightness, c.g * EliminatedBrightness, c.b * EliminatedBrightness, c.a);
+        }
     }
 
     private static void ApplyBombCapacity(PlayerCardView card, int capacity)

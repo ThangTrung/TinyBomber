@@ -2,7 +2,6 @@
 using System.Collections.Generic;
 using TMPro;
 using UnityEngine;
-using UnityEngine.UI;
 
 public class GameManager : MonoBehaviour
 {
@@ -49,9 +48,6 @@ public class GameManager : MonoBehaviour
     [SerializeField] private GameObject blastPrefab;
     private const float BlastDurationSeconds = 0.45f;
     private readonly Dictionary<Vector2Int, GameObject> bombs = new Dictionary<Vector2Int, GameObject>();
-    [SerializeField] private Text matchStatus;
-    [SerializeField] private Button matchButton;
-    [SerializeField] private Text matchButtonLabel;
     [SerializeField] private RuntimeAnimatorController[] pawnControllers = new RuntimeAnimatorController[4];
     [SerializeField] private TMP_FontAsset playerLabelFont;
     [SerializeField] private Material playerLabelMaterial;
@@ -226,34 +222,12 @@ public class GameManager : MonoBehaviour
     {
         int playerId = Client.instance ? Client.instance.myId : 0;
         bool connecting = Client.instance && Client.instance.IsConnecting;
+        int roundId = displayedRoundId > 0 ? displayedRoundId : ActiveRoundId;
         if (roomUi)
-            roomUi.Refresh(IsReady, RoomId, roomRequestPending, connecting, playerId,
+            roomUi.Refresh(IsReady, RoomId, phase, rosterOrder.Count > 0, roundId, readyCount, winnerId,
+                CanRequestStart, roomRequestPending, connecting, playerId,
                 connectionStatus, roomError, udpHealthWarning);
-        if (matchButton)
-        {
-            matchButton.gameObject.SetActive(RoomId > 0 && phase != MatchPhase.Playing);
-            matchButton.interactable = CanRequestStart;
-        }
-        if (matchButtonLabel) matchButtonLabel.text = phase == MatchPhase.Finished ? "Chơi lại" : "Bắt đầu";
         SyncInGameHud();
-        if (!matchStatus) return;
-
-        matchStatus.gameObject.SetActive(RoomId > 0);
-        if (RoomId == 0) return;
-
-        if (roomRequestPending) matchStatus.text = "Đang rời phòng…";
-        else if (roomError != null) matchStatus.text = roomError;
-        else if (phase == MatchPhase.Finished)
-        {
-            if (winnerId == 0) matchStatus.text = "Hòa!";
-            else if (ActiveRoundId != displayedRoundId) matchStatus.text = $"Người chơi {winnerId} thắng";
-            else if (winnerId == Client.instance.myId) matchStatus.text = "Bạn thắng!";
-            else matchStatus.text = $"Bạn thua! Người chơi {winnerId} thắng";
-        }
-        else if (!IsPlaying && phase == MatchPhase.Playing) matchStatus.text = "Chờ ván sau";
-        else if (!IsPlaying) matchStatus.text = $"Sẵn sàng: {readyCount}/{Constants.MAX_PLAYERS}";
-        else matchStatus.text = CanControl ? "Đang chơi" : "Bạn đã bị loại";
-        if (IsReady && udpHealthWarning != null) matchStatus.text += $"\n{udpHealthWarning}";
     }
 
     private void SyncInGameHud()
@@ -361,7 +335,6 @@ public class GameManager : MonoBehaviour
 
         ClearRound();
         instance = null;
-        if (matchButton) matchButton.onClick.RemoveListener(RequestStartOrReplay);
         if (blastSprite) Destroy(blastSprite);
     }
 
@@ -375,7 +348,6 @@ public class GameManager : MonoBehaviour
 
         instance = this;
         movementResolver = new MovementResolver(BombBlocksStep);
-        if (matchButton) matchButton.onClick.AddListener(RequestStartOrReplay);
         RefreshMatchUi();
     }
 
@@ -384,10 +356,7 @@ public class GameManager : MonoBehaviour
         if (instance != this || !Client.instance) return;
 
         if (roomUi)
-        {
-            var canvas = matchButton ? matchButton.GetComponentInParent<Canvas>() : roomUi.GetComponentInParent<Canvas>();
-            roomUi.Initialize(canvas ? canvas.transform : null, Client.instance, CreateRoom, JoinRoom, LeaveRoom);
-        }
+            roomUi.Initialize(Client.instance, CreateRoom, JoinRoom, LeaveRoom, RequestStartOrReplay);
         RefreshMatchUi();
     }
 
