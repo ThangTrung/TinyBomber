@@ -18,6 +18,8 @@ public class Client : MonoBehaviour
     public TCP tcp;
     public UDP udp;
     public bool IsConnecting { get; private set; }
+    public int? UdpPingMs { get; private set; }
+    public event Action<int?> OnUdpPingUpdated;
 
     private const int HandshakeTimeoutSeconds = 16;
 
@@ -163,6 +165,14 @@ public class Client : MonoBehaviour
         tcp = null;
         udp = null;
         myId = 0;
+        SetUdpPing(null);
+    }
+
+    internal void SetUdpPing(int? pingMs)
+    {
+        if (UdpPingMs == pingMs) return;
+        UdpPingMs = pingMs;
+        OnUdpPingUpdated?.Invoke(pingMs);
     }
 
     private void OnDestroy()
@@ -499,6 +509,8 @@ public class Client : MonoBehaviour
         private readonly AsyncCallback sendCompleted;
         private readonly Func<UdpClient, IAsyncResult, int> endSend;
         private readonly UdpHealthMonitor health = new UdpHealthMonitor();
+        private long? pendingProbeSequence;
+        private long pendingProbeSentAt;
 
         public void Close()
         {
@@ -551,8 +563,11 @@ public class Client : MonoBehaviour
                 health.BeginProbe(now, scheduled) is not long sequence) return false;
 
             using var probe = ProtocolV3.CreateUdpHealthProbe(instance.myId, token, sequence);
+            long sentAt = Stopwatch.GetTimestamp();
             if (TrySendData(probe))
             {
+                pendingProbeSequence = sequence;
+                pendingProbeSentAt = sentAt;
                 health.RecordProbeSent();
                 return true;
             }
@@ -669,6 +684,11 @@ public class Client : MonoBehaviour
 
         private void PublishHealth()
         {
+            if (health.IsDegraded || health.SocketUnavailable)
+            {
+                pendingProbeSequence = null;
+                instance.SetUdpPing(null);
+            }
             if (!instance.IsConnecting && GameManager.instance)
                 GameManager.instance.SetUdpHealth(health.IsDegraded, health.SocketUnavailable);
         }
@@ -697,8 +717,18 @@ public class Client : MonoBehaviour
                         break;
                     case ServerPackets.udpHealthEcho:
                         var echo = ProtocolV3.ReadUdpHealthEcho(packet);
+                        long now = Stopwatch.GetTimestamp();
                         if (!instance.IsConnecting && echo.Token.AsSpan().SequenceEqual(token) &&
-                            health.AcceptEcho(echo.Sequence, Stopwatch.GetTimestamp())) PublishHealth();
+                            health.AcceptEcho(echo.Sequence, now))
+                        {
+                            if (pendingProbeSequence == echo.Sequence)
+                            {
+                                pendingProbeSequence = null;
+                                double elapsedMs = (now - pendingProbeSentAt) * 1000.0 / Stopwatch.Frequency;
+                                instance.SetUdpPing(Math.Max(0, (int)Math.Round(elapsedMs)));
+                            }
+                            PublishHealth();
+                        }
                         break;
                 }
             }

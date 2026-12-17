@@ -94,7 +94,7 @@ public class ClientHandle : MonoBehaviour
 
     public static void PlayerDisconnected(Packet packet)
     {
-        if (IsCurrentRound(packet)) GameManager.RemovePlayer(packet.ReadInt());
+        if (IsCurrentRound(packet)) GameManager.RemovePlayerWithReason(packet.ReadInt(), "Đã rời phòng");
     }
 
     public static void BombPlaced(Packet packet)

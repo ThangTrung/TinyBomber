@@ -26,10 +26,15 @@ public class GameManager : MonoBehaviour
             if (bombUps.Spawn(col, row) && bombUpPrefab)
                 itemViews.Add(cell, Instantiate(bombUpPrefab, CellCenter(cell), Quaternion.identity));
         }
-        else if (bombUps.Collect(col, row, actor, capacity) && itemViews.TryGetValue(cell, out var view))
+        else if (bombUps.Collect(col, row, actor, capacity))
         {
-            itemViews.Remove(cell);
-            Destroy(view);
+            if (itemViews.TryGetValue(cell, out var view))
+            {
+                itemViews.Remove(cell);
+                Destroy(view);
+            }
+            if (inGameHud && bombUps.TryGetCapacity(actor, out int updatedCapacity))
+                inGameHud.SetPlayerBombCapacity(actor, updatedCapacity);
         }
     }
 
@@ -48,6 +53,7 @@ public class GameManager : MonoBehaviour
     [SerializeField] private RuntimeAnimatorController[] pawnControllers = new RuntimeAnimatorController[4];
     [SerializeField] private TMP_FontAsset playerLabelFont;
     [SerializeField] private Material playerLabelMaterial;
+    [SerializeField] private InGameHud inGameHud;
 
     private static readonly Color32 LocalLabelColor = new Color32(0xFF, 0xE0, 0x66, 0xFF);
     private static readonly Color32 RemoteLabelColor = new Color32(0xF5, 0xF5, 0xF5, 0xFF);
@@ -64,6 +70,7 @@ public class GameManager : MonoBehaviour
     private MovementResolver movementResolver;
     private MatchPhase phase;
     private int displayedRoundId;
+    private int hudRoundId;
     private int readyCount;
     private int winnerId;
     private RoomLobbyUi roomUi;
@@ -223,6 +230,7 @@ public class GameManager : MonoBehaviour
             matchButton.interactable = CanRequestStart;
         }
         if (matchButtonLabel) matchButtonLabel.text = phase == MatchPhase.Finished ? "Chơi lại" : "Bắt đầu";
+        SyncInGameHud();
         if (!matchStatus) return;
 
         if (!IsReady) matchStatus.text = connectionStatus;
@@ -241,6 +249,30 @@ public class GameManager : MonoBehaviour
         else matchStatus.text = CanControl ? "Đang chơi" : "Bạn đã bị loại";
         if (IsReady && udpHealthWarning != null) matchStatus.text += $"\n{udpHealthWarning}";
     }
+
+    private void SyncInGameHud()
+    {
+        if (!inGameHud) return;
+        bool shouldShow = RoomId > 0 && rosterOrder.Count > 0 &&
+            (phase == MatchPhase.Playing || phase == MatchPhase.Finished);
+        if (!shouldShow)
+        {
+            hudRoundId = 0;
+            inGameHud.Hide();
+            return;
+        }
+        if (hudRoundId == ActiveRoundId) return;
+
+        hudRoundId = ActiveRoundId;
+        int localId = Client.instance ? Client.instance.myId : 0;
+        inGameHud.ShowRoster(GetRosterSnapshot(), GetRosterSlot, localId, GetPlayerBombCapacity);
+        foreach (int playerId in rosterOrder)
+            if (!players.ContainsKey(playerId) && !pendingSpawns.Contains(playerId))
+                inGameHud.SetPlayerAlive(playerId, false, "Đã bị loại");
+    }
+
+    private int GetPlayerBombCapacity(int playerId) =>
+        bombUps.TryGetCapacity(playerId, out int capacity) ? capacity : ProtocolV5.InitialCapacity;
 
     private static Vector2 CellCenter(Vector2Int cell) => new Vector2(cell.x - 8.5f, cell.y - 7.5f);
 
@@ -340,6 +372,8 @@ public class GameManager : MonoBehaviour
 
         players.Add(_id, _player);
         bombUps.SpawnPlayer(_id);
+        if (inGameHud && bombUps.TryGetCapacity(_id, out int capacity))
+            inGameHud.SetPlayerBombCapacity(_id, capacity);
         if (IsPlaying && !isLocal) ApplyStoredPeerPosition(_id, _player);
     }
 
@@ -375,7 +409,9 @@ public class GameManager : MonoBehaviour
         label.rectTransform.sizeDelta = new Vector2(2f, 0.6f);
     }
 
-    public static void RemovePlayer(int id)
+    public static void RemovePlayer(int id) => RemovePlayerWithReason(id, "Đã bị loại");
+
+    internal static void RemovePlayerWithReason(int id, string reasonLabel)
     {
         if (instance)
         {
@@ -383,6 +419,8 @@ public class GameManager : MonoBehaviour
             instance.pendingSpawns.Remove(id);
             instance.movementOrdering.RemovePeer(id);
             if (Client.instance && id == Client.instance.myId) instance.movementOrdering.ResetLocal();
+            if (instance.rosterSlots.ContainsKey(id) && instance.inGameHud)
+                instance.inGameHud.SetPlayerAlive(id, false, reasonLabel);
         }
         if (!players.TryGetValue(id, out var player)) return;
         players.Remove(id);
@@ -410,6 +448,8 @@ public class GameManager : MonoBehaviour
         movementOrdering.Reset();
         movementResolver?.Reset();
         ActiveRoundId = 0;
+        hudRoundId = 0;
+        if (inGameHud) inGameHud.Hide();
         rosterSlots.Clear();
         rosterOrder.Clear();
         pendingSpawns.Clear();
