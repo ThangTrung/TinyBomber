@@ -1,7 +1,7 @@
 ﻿using GameShared;
 using System.Collections.Generic;
+using TMPro;
 using UnityEngine;
-using UnityEngine.UI;
 
 public class GameManager : MonoBehaviour
 {
@@ -25,10 +25,15 @@ public class GameManager : MonoBehaviour
             if (bombUps.Spawn(col, row) && bombUpPrefab)
                 itemViews.Add(cell, Instantiate(bombUpPrefab, CellCenter(cell), Quaternion.identity));
         }
-        else if (bombUps.Collect(col, row, actor, capacity) && itemViews.TryGetValue(cell, out var view))
+        else if (bombUps.Collect(col, row, actor, capacity))
         {
-            itemViews.Remove(cell);
-            Destroy(view);
+            if (itemViews.TryGetValue(cell, out var view))
+            {
+                itemViews.Remove(cell);
+                Destroy(view);
+            }
+            if (inGameHud && bombUps.TryGetCapacity(actor, out int updatedCapacity))
+                inGameHud.SetPlayerBombCapacity(actor, updatedCapacity);
         }
     }
 
@@ -40,10 +45,19 @@ public class GameManager : MonoBehaviour
     }
 
     public GameObject bombPrefab;
+    [SerializeField] private GameObject blastPrefab;
+    private const float BlastDurationSeconds = 0.45f;
     private readonly Dictionary<Vector2Int, GameObject> bombs = new Dictionary<Vector2Int, GameObject>();
-    [SerializeField] private Text matchStatus;
-    [SerializeField] private Button matchButton;
-    [SerializeField] private Text matchButtonLabel;
+    [SerializeField] private RuntimeAnimatorController[] pawnControllers = new RuntimeAnimatorController[4];
+    [SerializeField] private TMP_FontAsset playerLabelFont;
+    [SerializeField] private Material playerLabelMaterial;
+    [SerializeField] private InGameHud inGameHud;
+    [SerializeField] private RoomLobbyUi roomUi;
+
+    private static readonly Color32 LocalLabelColor = new Color32(0xFF, 0xE0, 0x66, 0xFF);
+    private static readonly Color32 RemoteLabelColor = new Color32(0xF5, 0xF5, 0xF5, 0xFF);
+    private readonly Dictionary<int, int> rosterSlots = new Dictionary<int, int>();
+    private readonly List<int> rosterOrder = new List<int>();
 
     private readonly List<GameObject> blasts = new List<GameObject>();
     private readonly HashSet<int> pendingSpawns = new HashSet<int>();
@@ -55,9 +69,9 @@ public class GameManager : MonoBehaviour
     private MovementResolver movementResolver;
     private MatchPhase phase;
     private int displayedRoundId;
+    private int hudRoundId;
     private int readyCount;
     private int winnerId;
-    private RoomLobbyUi roomUi;
     private bool roomRequestPending;
     private string roomError;
     private string connectionStatus = "Nhập địa chỉ server.";
@@ -66,6 +80,8 @@ public class GameManager : MonoBehaviour
     public int RoomId { get; private set; }
     public int ActiveRoundId { get; private set; }
     public bool IsReady { get; private set; }
+    public int GetRosterSlot(int playerId) => rosterSlots.TryGetValue(playerId, out int slot) ? slot : 0;
+    public IReadOnlyList<int> GetRosterSnapshot() => rosterOrder;
     public bool IsPlaying => phase == MatchPhase.Playing &&
         ActiveRoundId > 0 && ActiveRoundId == displayedRoundId;
     public bool CanControl => IsPlaying && !roomRequestPending && terrain != null && pendingSpawns.Count == 0 &&
@@ -168,6 +184,13 @@ public class GameManager : MonoBehaviour
 
         ClearRound();
         ActiveRoundId = roundId;
+        for (int i = 0; i < roster.Length; i++)
+        {
+            int playerId = roster[i];
+            if (rosterSlots.ContainsKey(playerId)) continue;
+            rosterSlots[playerId] = i < 4 ? i : 0;
+            rosterOrder.Add(playerId);
+        }
         pendingSpawns.UnionWith(roster);
         RefreshMatchUi();
     }
@@ -197,32 +220,54 @@ public class GameManager : MonoBehaviour
 
     private void RefreshMatchUi()
     {
-        roomUi?.Refresh(IsReady, RoomId, roomRequestPending,
-            Client.instance && Client.instance.IsConnecting);
-        if (matchButton)
-        {
-            matchButton.gameObject.SetActive(RoomId > 0 && phase != MatchPhase.Playing);
-            matchButton.interactable = CanRequestStart;
-        }
-        if (matchButtonLabel) matchButtonLabel.text = phase == MatchPhase.Finished ? "Chơi lại" : "Bắt đầu";
-        if (!matchStatus) return;
-
-        if (!IsReady) matchStatus.text = connectionStatus;
-        else if (roomRequestPending) matchStatus.text = RoomId == 0 ? "Đang vào phòng…" : "Đang rời phòng…";
-        else if (roomError != null) matchStatus.text = roomError;
-        else if (RoomId == 0) matchStatus.text = "Tạo phòng hoặc nhập mã";
-        else if (phase == MatchPhase.Finished)
-        {
-            if (winnerId == 0) matchStatus.text = "Hòa!";
-            else if (ActiveRoundId != displayedRoundId) matchStatus.text = $"Người chơi {winnerId} thắng";
-            else if (winnerId == Client.instance.myId) matchStatus.text = "Bạn thắng!";
-            else matchStatus.text = $"Bạn thua! Người chơi {winnerId} thắng";
-        }
-        else if (!IsPlaying && phase == MatchPhase.Playing) matchStatus.text = "Chờ ván sau";
-        else if (!IsPlaying) matchStatus.text = $"Sẵn sàng: {readyCount}/{Constants.MAX_PLAYERS}";
-        else matchStatus.text = CanControl ? "Đang chơi" : "Bạn đã bị loại";
-        if (IsReady && udpHealthWarning != null) matchStatus.text += $"\n{udpHealthWarning}";
+        int playerId = Client.instance ? Client.instance.myId : 0;
+        bool connecting = Client.instance && Client.instance.IsConnecting;
+        int roundId = displayedRoundId > 0 ? displayedRoundId : ActiveRoundId;
+        if (roomUi)
+            roomUi.Refresh(IsReady, RoomId, phase, rosterOrder.Count > 0, roundId, readyCount, winnerId,
+                CanRequestStart, roomRequestPending, connecting, playerId,
+                connectionStatus, roomError, udpHealthWarning);
+        SyncInGameHud();
     }
+
+    private void SyncInGameHud()
+    {
+        if (!inGameHud) return;
+        bool shouldShow = RoomId > 0 && rosterOrder.Count > 0 &&
+            (phase == MatchPhase.Playing || phase == MatchPhase.Finished);
+        if (!shouldShow)
+        {
+            hudRoundId = 0;
+            inGameHud.Hide();
+            return;
+        }
+
+        int localId = Client.instance ? Client.instance.myId : 0;
+        if (hudRoundId != ActiveRoundId)
+        {
+            hudRoundId = ActiveRoundId;
+            inGameHud.ShowRoster(GetRosterSnapshot(), GetRosterSlot, localId, GetPlayerBombCapacity);
+            foreach (int playerId in rosterOrder)
+                if (!players.ContainsKey(playerId) && !pendingSpawns.Contains(playerId))
+                    inGameHud.SetPlayerAlive(playerId, false, "Đã bị loại");
+        }
+
+        UpdateMatchBanner(localId);
+    }
+
+    private void UpdateMatchBanner(int localId)
+    {
+        if (!inGameHud) return;
+        int aliveCount = 0;
+        foreach (int playerId in rosterOrder)
+            if (players.ContainsKey(playerId) || pendingSpawns.Contains(playerId))
+                aliveCount++;
+        int roundId = ActiveRoundId > 0 ? ActiveRoundId : displayedRoundId;
+        inGameHud.SetMatchBanner(roundId, phase, aliveCount, rosterOrder.Count, winnerId, localId);
+    }
+
+    private int GetPlayerBombCapacity(int playerId) =>
+        bombUps.TryGetCapacity(playerId, out int capacity) ? capacity : ProtocolV5.InitialCapacity;
 
     private static Vector2 CellCenter(Vector2Int cell) => new Vector2(cell.x - 8.5f, cell.y - 7.5f);
 
@@ -259,20 +304,28 @@ public class GameManager : MonoBehaviour
             softBlocks.Remove(cell);
             Destroy(block);
         }
-        if (!blastSprite)
-            blastSprite = Sprite.Create(Texture2D.whiteTexture, new Rect(0, 0, 1, 1), new Vector2(0.5f, 0.5f), 1f);
         blasts.RemoveAll(flash => !flash);
+        if (!blastPrefab && !blastSprite)
+            blastSprite = Sprite.Create(Texture2D.whiteTexture, new Rect(0, 0, 1, 1), new Vector2(0.5f, 0.5f), 1f);
         foreach (var cell in affected)
         {
-            var flash = new GameObject("Blast");
-            flash.transform.SetParent(transform, true);
-            flash.transform.position = CellCenter(cell);
-            var sprite = flash.AddComponent<SpriteRenderer>();
-            sprite.sprite = blastSprite;
-            sprite.color = new Color(1f, 0.55f, 0.12f, 0.75f);
-            sprite.sortingOrder = 100;
+            GameObject flash;
+            if (blastPrefab)
+            {
+                flash = Instantiate(blastPrefab, CellCenter(cell), Quaternion.identity, transform);
+            }
+            else
+            {
+                flash = new GameObject("Blast");
+                flash.transform.SetParent(transform, true);
+                flash.transform.position = CellCenter(cell);
+                var sprite = flash.AddComponent<SpriteRenderer>();
+                sprite.sprite = blastSprite;
+                sprite.color = new Color(1f, 0.55f, 0.12f, 0.75f);
+                sprite.sortingOrder = 10;
+            }
             blasts.Add(flash);
-            Destroy(flash, 0.2f);
+            Destroy(flash, blastPrefab ? BlastDurationSeconds : 0.2f);
         }
     }
 
@@ -281,9 +334,7 @@ public class GameManager : MonoBehaviour
         if (instance != this) return;
 
         ClearRound();
-        roomUi?.Destroy();
         instance = null;
-        if (matchButton) matchButton.onClick.RemoveListener(RequestStartOrReplay);
         if (blastSprite) Destroy(blastSprite);
     }
 
@@ -297,17 +348,15 @@ public class GameManager : MonoBehaviour
 
         instance = this;
         movementResolver = new MovementResolver(BombBlocksStep);
-        if (matchButton) matchButton.onClick.AddListener(RequestStartOrReplay);
         RefreshMatchUi();
     }
 
     private void Start()
     {
-        if (instance != this || !matchButton || !Client.instance) return;
+        if (instance != this || !Client.instance) return;
 
-        var canvas = matchButton.GetComponentInParent<Canvas>();
-        if (canvas)
-            roomUi = new RoomLobbyUi(canvas.transform, Client.instance, CreateRoom, JoinRoom, LeaveRoom);
+        if (roomUi)
+            roomUi.Initialize(Client.instance, CreateRoom, JoinRoom, LeaveRoom, RequestStartOrReplay);
         RefreshMatchUi();
     }
 
@@ -315,22 +364,53 @@ public class GameManager : MonoBehaviour
     {
         if (!pendingSpawns.Remove(_id)) return;
 
-        GameObject _player;
-        if (_id == Client.instance.myId)
-        {
-            _player = Instantiate(localPlayerPrefab, _position, Quaternion.identity);
-        }
-        else
-        {
-            _player = Instantiate(playerPrefab, _position, Quaternion.identity);
-        }
+        bool isLocal = _id == Client.instance.myId;
+        GameObject _player = Instantiate(isLocal ? localPlayerPrefab : playerPrefab, _position, Quaternion.identity);
+        ApplyPawnController(_player, _id);
+        AttachPlayerLabel(_player, _id, isLocal);
 
         players.Add(_id, _player);
         bombUps.SpawnPlayer(_id);
-        if (IsPlaying && _id != Client.instance.myId) ApplyStoredPeerPosition(_id, _player);
+        if (inGameHud && bombUps.TryGetCapacity(_id, out int capacity))
+            inGameHud.SetPlayerBombCapacity(_id, capacity);
+        if (IsPlaying && !isLocal) ApplyStoredPeerPosition(_id, _player);
     }
 
-    public static void RemovePlayer(int id)
+    private void ApplyPawnController(GameObject player, int playerId)
+    {
+        if (!player.TryGetComponent(out Animator animator) || pawnControllers == null || pawnControllers.Length == 0)
+            return;
+
+        int slot = GetRosterSlot(playerId);
+        int index = (uint)slot < (uint)pawnControllers.Length ? slot : 0;
+        if (!pawnControllers[index]) return;
+
+        animator.runtimeAnimatorController = pawnControllers[index];
+        animator.SetBool("IsMoving", false);
+    }
+
+    private void AttachPlayerLabel(GameObject player, int playerId, bool isLocal)
+    {
+        var labelObj = new GameObject("PlayerLabel");
+        labelObj.transform.SetParent(player.transform, false);
+        labelObj.transform.localPosition = new Vector3(0f, 0.85f, 0f);
+
+        var label = labelObj.AddComponent<TextMeshPro>();
+        if (playerLabelFont) label.font = playerLabelFont;
+        if (playerLabelMaterial) label.fontSharedMaterial = playerLabelMaterial;
+        label.text = isLocal ? "YOU" : $"P{playerId}";
+        label.fontSize = 3.2f;
+        label.alignment = TextAlignmentOptions.Center;
+        label.color = isLocal ? LocalLabelColor : RemoteLabelColor;
+        label.enableWordWrapping = false;
+        label.raycastTarget = false;
+        label.sortingOrder = 15;
+        label.rectTransform.sizeDelta = new Vector2(2f, 0.6f);
+    }
+
+    public static void RemovePlayer(int id) => RemovePlayerWithReason(id, "Đã bị loại");
+
+    internal static void RemovePlayerWithReason(int id, string reasonLabel)
     {
         if (instance)
         {
@@ -338,13 +418,17 @@ public class GameManager : MonoBehaviour
             instance.pendingSpawns.Remove(id);
             instance.movementOrdering.RemovePeer(id);
             if (Client.instance && id == Client.instance.myId) instance.movementOrdering.ResetLocal();
+            if (instance.rosterSlots.ContainsKey(id) && instance.inGameHud)
+                instance.inGameHud.SetPlayerAlive(id, false, reasonLabel);
         }
-        if (!players.TryGetValue(id, out var player)) return;
-        players.Remove(id);
-        if (player != null)
+        if (players.TryGetValue(id, out var player))
         {
-            player.SetActive(false);
-            Destroy(player);
+            players.Remove(id);
+            if (player != null)
+            {
+                player.SetActive(false);
+                Destroy(player);
+            }
         }
         if (instance) instance.RefreshMatchUi();
     }
@@ -365,6 +449,10 @@ public class GameManager : MonoBehaviour
         movementOrdering.Reset();
         movementResolver?.Reset();
         ActiveRoundId = 0;
+        hudRoundId = 0;
+        if (inGameHud) inGameHud.Hide();
+        rosterSlots.Clear();
+        rosterOrder.Clear();
         pendingSpawns.Clear();
         terrain = null;
         ClearBombs();
