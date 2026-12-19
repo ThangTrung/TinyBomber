@@ -13,6 +13,12 @@ namespace GameServer
         internal readonly int[,] mapData = new int[Constants.MAP_WIDTH, Constants.MAP_HEIGHT];
         private sealed record Bomb(Player Owner, int Col, int Row, int Range, long Deadline);
         private readonly List<Bomb> bombs = new();
+        private readonly List<Player> aliveCache = new(Constants.MAX_PLAYERS);
+        private readonly HashSet<Player> hitCache = new();
+        private readonly List<(int Col, int Row)> brokenCache = new();
+        private readonly List<(int, int)> affectedCache = new();
+        private readonly List<(int, int)> destroyedCache = new();
+        private static readonly Comparison<Player> ComparePlayerById = (a, b) => a.id.CompareTo(b.id);
         private const int BombUpDropPercent = 25;
         private readonly Random itemRandom;
         internal readonly HashSet<(int Col, int Row)> BombUps = new();
@@ -115,74 +121,107 @@ namespace GameServer
         {
             if (Phase != MatchPhase.Playing) return;
 
-            var alive = members.Select(slot => slot.player)
-                .OfType<Player>().Where(player => player.isAlive).ToList();
-            List<(int Col, int Row)>? broken = null;
-            var hit = new HashSet<Player>();
-            // With a fixed fuse, insertion order is deadline order.
-            while (bombs.Count > 0 && bombs[0].Deadline <= now)
+            aliveCache.Clear();
+            for (int i = 0; i < members.Count; i++)
             {
-                Bomb bomb = bombs[0];
-                bombs.RemoveAt(0);
-                var affected = new List<(int, int)> { (bomb.Col, bomb.Row) };
-                var destroyed = new List<(int, int)>();
-                foreach (var (dx, dy) in directions)
+                var player = members[i].player;
+                if (player is { isAlive: true }) aliveCache.Add(player);
+            }
+
+            bool anyExploded = false;
+            // With a fixed fuse, insertion order is deadline order.
+            if (bombs.Count > 0 && bombs[0].Deadline <= now)
+            {
+                anyExploded = true;
+                hitCache.Clear();
+                brokenCache.Clear();
+
+                while (bombs.Count > 0 && bombs[0].Deadline <= now)
                 {
-                    for (int step = 1; step <= bomb.Range; step++)
+                    Bomb bomb = bombs[0];
+                    bombs.RemoveAt(0);
+                    affectedCache.Clear();
+                    destroyedCache.Clear();
+                    affectedCache.Add((bomb.Col, bomb.Row));
+                    for (int d = 0; d < directions.Length; d++)
                     {
-                        int col = bomb.Col + dx * step, row = bomb.Row + dy * step;
-                        if (!InBounds(col, row) || mapData[col, row] == 1) break;
-                        affected.Add((col, row));
-                        if (mapData[col, row] == 2)
+                        var (dx, dy) = directions[d];
+                        for (int step = 1; step <= bomb.Range; step++)
                         {
-                            mapData[col, row] = 0;
-                            destroyed.Add((col, row));
-                            (broken ??= new()).Add((col, row));
-                            break;
+                            int col = bomb.Col + dx * step, row = bomb.Row + dy * step;
+                            if (!InBounds(col, row) || mapData[col, row] == 1) break;
+                            affectedCache.Add((col, row));
+                            if (mapData[col, row] == 2)
+                            {
+                                mapData[col, row] = 0;
+                                destroyedCache.Add((col, row));
+                                brokenCache.Add((col, row));
+                                break;
+                            }
                         }
                     }
+                    for (int i = 0; i < aliveCache.Count; i++)
+                    {
+                        var player = aliveCache[i];
+                        if (affectedCache.Contains(WorldToGrid(player.x, player.y))) hitCache.Add(player);
+                    }
+
+                    EventMetrics.Record(ServerEvent.Explosion);
+                    EventMetrics.Record(ServerEvent.SoftDestroyed, destroyedCache.Count);
+                    ServerSend.BombExploded(this, bomb.Col, bomb.Row, affectedCache, destroyedCache);
                 }
-                foreach (var player in alive)
+
+                if (hitCache.Count > 0)
                 {
-                    if (affected.Contains(WorldToGrid(player.x, player.y))) hit.Add(player);
+                    foreach (var player in hitCache)
+                    {
+                        player.hp = 0;
+                        player.isAlive = false;
+                        ServerSend.PlayerEliminated(this, player.id);
+                    }
+
+                    for (int i = aliveCache.Count - 1; i >= 0; i--)
+                    {
+                        if (hitCache.Contains(aliveCache[i])) aliveCache.RemoveAt(i);
+                    }
                 }
-
-                EventMetrics.Record(ServerEvent.Explosion);
-                EventMetrics.Record(ServerEvent.SoftDestroyed, destroyed.Count);
-                ServerSend.BombExploded(this, bomb.Col, bomb.Row, affected, destroyed);
             }
 
-            foreach (var player in hit)
+            if (aliveCache.Count > 1)
             {
-                player.hp = 0;
-                player.isAlive = false;
-                ServerSend.PlayerEliminated(this, player.id);
-            }
-
-            alive.RemoveAll(hit.Contains);
-            if (alive.Count > 1)
-            {
-                if (broken != null)
-                    foreach (var cell in broken)
+                if (anyExploded && brokenCache.Count > 0)
+                {
+                    for (int i = 0; i < brokenCache.Count; i++)
+                    {
+                        var cell = brokenCache[i];
                         if (itemRandom.Next(100) < BombUpDropPercent && BombUps.Add(cell))
                             ServerSend.BombUp(this, cell.Col, cell.Row);
+                    }
+                }
 
                 if (BombUps.Count > 0)
-                    foreach (var player in alive.OrderBy(p => p.id))
+                {
+                    aliveCache.Sort(ComparePlayerById);
+                    for (int i = 0; i < aliveCache.Count; i++)
                     {
+                        var player = aliveCache[i];
                         var cell = WorldToGrid(player.x, player.y);
                         if (!BombUps.Remove(cell)) continue;
                         player.maxActiveBombs = Math.Min(player.maxActiveBombs + 1, ProtocolV5.MaximumCapacity);
                         ServerSend.BombUp(this, cell.col, cell.row, player);
                     }
+                }
 
-                foreach (var player in alive)
+                for (int i = 0; i < aliveCache.Count; i++)
+                {
+                    var player = aliveCache[i];
                     if (player.TryTakeFinalPositionRefresh(now, finalPositionIdleDelay))
                         ServerSend.RefreshFinalPeerPosition(this, player);
+                }
                 return;
             }
 
-            WinnerId = alive.Count == 1 ? alive[0].id : 0;
+            WinnerId = aliveCache.Count == 1 ? aliveCache[0].id : 0;
             EventMetrics.Record(ServerEvent.RoundFinish);
             Phase = MatchPhase.Finished;
             bombs.Clear();

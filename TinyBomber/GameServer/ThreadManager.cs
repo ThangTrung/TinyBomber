@@ -1,30 +1,38 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Threading;
 
 namespace GameServer
 {
     internal sealed class ThreadManager
     {
-        private List<(Action Run, bool Gameplay)> actionQueue = new();
-        private List<(Action Run, bool Gameplay)> nextQueue = new();
+        private List<Action> actionQueue = new();
+        private List<Action> nextQueue = new();
         private readonly object queueLock = new();
-        internal const int GameplayLimit = 256;
+        internal const int GameplayLimit = 2048;
+        private readonly int gameplayLimit;
+        private int nextGameplayCount;
         private int gameplayOutstanding;
         internal int GameplayPeak { get; private set; }
         internal long GameplayRejected { get; private set; }
+
+        internal ThreadManager(int gameplayLimit = GameplayLimit)
+        {
+            if (gameplayLimit <= 0) throw new ArgumentOutOfRangeException(nameof(gameplayLimit));
+            this.gameplayLimit = gameplayLimit;
+        }
 
         internal bool TryEnqueueGameplay(Action action)
         {
             lock (queueLock)
             {
-                if (gameplayOutstanding >= GameplayLimit)
+                if (gameplayOutstanding >= gameplayLimit)
                 {
                     GameplayRejected++;
                     return false;
                 }
-                nextQueue.Add((action, true));
+                nextQueue.Add(action);
+                nextGameplayCount++;
                 GameplayPeak = Math.Max(GameplayPeak, ++gameplayOutstanding);
                 return true;
             }
@@ -40,45 +48,55 @@ namespace GameServer
 
             lock (queueLock)
             {
-                nextQueue.Add((action, false));
+                nextQueue.Add(action);
             }
         }
 
         internal ActionBatchMetrics DrainActions()
         {
             long actionStart = Stopwatch.GetTimestamp();
+            int gameplayCount;
 
             lock (queueLock)
             {
                 var temp = actionQueue;
                 actionQueue = nextQueue;
                 nextQueue = temp;
+                gameplayCount = nextGameplayCount;
+                nextGameplayCount = 0;
             }
 
             int actionsThisFrame = actionQueue.Count;
             int succeeded = 0;
             int failed = 0;
 
-            foreach (var (action, gameplay) in actionQueue)
+            try
             {
-                try
+                for (int i = 0; i < actionsThisFrame; i++)
                 {
-                    action();
-                    succeeded++;
+                    try
+                    {
+                        actionQueue[i]();
+                        succeeded++;
+                    }
+                    catch (Exception ex)
+                    {
+                        failed++;
+                        Console.WriteLine($"[ERROR] ThreadManager Exception: {ex.Message}");
+                        Console.WriteLine($"[ERROR] StackTrace: {ex.StackTrace}");
+                    }
                 }
-                catch (Exception ex)
+            }
+            finally
+            {
+                actionQueue.Clear();
+                if (gameplayCount > 0)
                 {
-                    failed++;
-                    Console.WriteLine($"[ERROR] ThreadManager Exception: {ex.Message}");
-                    Console.WriteLine($"[ERROR] StackTrace: {ex.StackTrace}");
-                }
-                finally
-                {
-                    if (gameplay) lock (queueLock) gameplayOutstanding--;
+                    // Decrement once per batch after execution to eliminate per-action locking while preserving in-flight backpressure.
+                    lock (queueLock) gameplayOutstanding -= gameplayCount;
                 }
             }
 
-            actionQueue.Clear();
             double actionMs = Stopwatch.GetElapsedTime(actionStart).TotalMilliseconds;
             return new ActionBatchMetrics(actionMs, 0, actionsThisFrame, succeeded, failed);
         }
@@ -87,6 +105,5 @@ namespace GameServer
         {
             lock (queueLock) return nextQueue.Count;
         }
-
     }
 }
