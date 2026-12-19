@@ -11,11 +11,13 @@ namespace GameServer
         public int id;
         public Player? player;
         internal GameLogic? Room { get; set; }
-        internal string? Username { get; set; }
-        internal bool UdpConfirmed { get; set; }
-        internal bool IsReady => Username != null && UdpConfirmed;
-        public TCP tcp;
-        public UDP udp;
+        private volatile string? username;
+        private volatile bool udpConfirmed;
+        internal string? Username { get => username; set => username = value; }
+        internal bool UdpConfirmed { get => udpConfirmed; set => udpConfirmed = value; }
+        internal bool IsReady => username != null && udpConfirmed;
+        public volatile TCP tcp;
+        public volatile UDP udp;
 
         public Client(int _clientId)
         {
@@ -29,7 +31,8 @@ namespace GameServer
             private const int HandshakeTimeoutSeconds = 20;
             private static readonly long HeartbeatInterval = 5 * Stopwatch.Frequency;
             private static readonly long HeartbeatTimeout = 20 * Stopwatch.Frequency;
-            public TcpClient socket = null!;
+            internal const int TcpSocketBufferSize = 32 * 1024;
+            public volatile TcpClient socket = null!;
             private readonly int id;
             private static long nextConnection;
             private static long lastWriteWarning, lastReadWarning;
@@ -96,14 +99,15 @@ namespace GameServer
 
             internal void StartReceiving()
             {
-                socket.ReceiveBufferSize = Constants.DATA_BUFFER_SIZE;
-                socket.SendBufferSize = Constants.DATA_BUFFER_SIZE;
+                socket.NoDelay = true;
+                socket.ReceiveBufferSize = TcpSocketBufferSize;
+                socket.SendBufferSize = TcpSocketBufferSize;
 
                 stream = socket.GetStream();
-                receiveBuffer = new byte[Constants.DATA_BUFFER_SIZE];
+                receiveBuffer = new byte[TcpSocketBufferSize];
                 frameReader = new TcpFrameReader();
 
-                stream.BeginRead(receiveBuffer, 0, Constants.DATA_BUFFER_SIZE, ReceiveCallback, null);
+                stream.BeginRead(receiveBuffer, 0, receiveBuffer.Length, ReceiveCallback, null);
 
                 ServerSend.ServerHello(this, id);
             }
@@ -187,7 +191,10 @@ namespace GameServer
                     Server.QueueDisconnect(id, this, "tcp-send-limit");
                     return false;
                 }
-                _ = WritePending();
+                if (Server.IsRunning)
+                    ThreadPool.UnsafeQueueUserWorkItem(static state => _ = ((TCP)state!).WritePending(), this, preferLocal: false);
+                else
+                    _ = WritePending();
                 return true;
             }
 
@@ -295,6 +302,7 @@ namespace GameServer
                     }
 
                     _packet.ReadInt();
+                    if (SessionToken == null) return Task.CompletedTask;
                     if (packetId == (int)ClientPackets.placeBomb)
                     {
                         int roomId = _packet.ReadInt();
@@ -331,7 +339,7 @@ namespace GameServer
             private Task EnqueueCurrent(Action<Client> action) => Server.AdmitControl(id, this, slot =>
             {
                 var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                Server.Rooms.Control.EnqueueAction(() =>
+                if (!Server.Rooms.Control.TryEnqueueControl(() =>
                 {
                     try
                     {
@@ -340,7 +348,10 @@ namespace GameServer
                         done.SetResult();
                     }
                     catch (Exception error) { done.SetException(error); }
-                });
+                }))
+                {
+                    return Task.CompletedTask;
+                }
                 return done.Task;
             });
 
@@ -400,7 +411,7 @@ namespace GameServer
                     }
                     catch { EventMetrics.Record(ServerEvent.TcpMalformed); throw; }
 
-                    if (!closed && !Closing) stream.BeginRead(receiveBuffer, 0, Constants.DATA_BUFFER_SIZE, ReceiveCallback, null);
+                    if (!closed && !Closing) stream.BeginRead(receiveBuffer, 0, receiveBuffer.Length, ReceiveCallback, null);
                 }
                 catch (Exception _ex)
                 {
@@ -413,18 +424,36 @@ namespace GameServer
         }
         public class UDP
         {
+            private sealed class CachedEndpoint(IPEndPoint endPoint, SocketAddress address)
+            {
+                internal readonly IPEndPoint EndPoint = endPoint;
+                internal readonly SocketAddress Address = address;
+            }
+
             public volatile IPEndPoint? endPoint;
+            private volatile CachedEndpoint? cachedEndpoint;
             internal byte[]? ProbeNonce { get; private set; }
             public void Connect(IPEndPoint _endPoint)
             {
                 ProbeNonce = ProtocolV2.NewProbeNonce();
+                Rebind(_endPoint);
+            }
+
+            internal void Rebind(IPEndPoint _endPoint)
+            {
+                cachedEndpoint = new CachedEndpoint(_endPoint, _endPoint.Serialize());
                 endPoint = _endPoint;
             }
 
             public void SendData(Packet _packet)
             {
                 var recipient = endPoint;
-                if (recipient != null) Server.SendUDPData(recipient, _packet);
+                if (recipient == null) return;
+                var cached = cachedEndpoint;
+                SocketAddress? address = cached != null && ReferenceEquals(cached.EndPoint, recipient)
+                    ? cached.Address
+                    : null;
+                Server.SendUDPData(recipient, address, _packet);
             }
 
         }

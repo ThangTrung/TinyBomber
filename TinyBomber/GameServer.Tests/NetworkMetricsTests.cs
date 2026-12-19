@@ -191,18 +191,14 @@ public sealed class NetworkMetricsTests(Xunit.Abstractions.ITestOutputHelper out
         {
             UdpSocket.SetValue(null, sender);
             using var recipient = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
-            byte[] payload = new byte[23];
-            IAsyncResult operation = sender.BeginSend(payload, payload.Length,
-                (IPEndPoint)recipient.Client.LocalEndPoint!, null, (sender, Server.Network));
-            using var completed = operation.AsyncWaitHandle;
-            Assert.True(completed.WaitOne(TimeSpan.FromSeconds(5)));
+            var target = (IPEndPoint)recipient.Client.LocalEndPoint!;
             TestHost.Disconnect(slotId, slot.tcp);
             var newTcp = slot.tcp;
             var newUdp = slot.udp;
-            UdpSocket.SetValue(null, replacement);
             if (failEnd) sender.Dispose();
-            typeof(Server).GetMethod("UdpSendCallback", BindingFlags.Static | BindingFlags.NonPublic)!
-                .Invoke(null, new object[] { operation });
+            using var packet = new Packet(new byte[23]);
+            Server.SendUDPData(target, packet);
+            UdpSocket.SetValue(null, replacement);
             NetworkTotals after = Server.Network.ReadTotals();
             Assert.Same(newTcp, slot.tcp);
             Assert.Same(newUdp, slot.udp);

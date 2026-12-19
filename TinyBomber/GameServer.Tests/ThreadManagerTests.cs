@@ -181,6 +181,53 @@ namespace GameServer.Tests
         }
 
         [Fact]
+        public void ThreadManager_ControlQueueBound_RejectsOverflowAndAllowsSystemActions()
+        {
+            var bounded = new ThreadManager(controlLimit: 4);
+            int ran = 0;
+            for (int i = 0; i < 4; i++)
+                Assert.True(bounded.TryEnqueueControl(() => ran++));
+
+            Assert.False(bounded.TryEnqueueControl(() => ran += 100));
+            bounded.EnqueueAction(() => ran += 100);
+            Assert.Equal(2, bounded.ControlRejected);
+            Assert.Equal(4, bounded.GetWaitingActionCount());
+
+            // System actions bypass the client control cap so disconnects/cleanup never drop.
+            bounded.EnqueueSystemAction(() => ran += 10);
+            Assert.Equal(5, bounded.GetWaitingActionCount());
+
+            var batch = bounded.DrainActions();
+            Assert.Equal(5, batch.Succeeded);
+            Assert.Equal(14, ran);
+            Assert.True(bounded.TryEnqueueControl(() => ran++));
+            Assert.Equal(1, bounded.DrainActions().Succeeded);
+            Assert.Equal(15, ran);
+        }
+
+        [Fact]
+        public void TickPacer_HighResolutionPacing_HoldsCloseTo30HzWithoutExcessiveOvershoot()
+        {
+            using var timerScope = TickPacer.EnableHighResolutionTimer();
+            const int ticks = 30;
+            double totalLatenessMs = 0;
+            long deadline = Stopwatch.GetTimestamp() + TickPacer.Period;
+            var sw = Stopwatch.StartNew();
+
+            for (int i = 0; i < ticks; i++)
+            {
+                var metrics = TickPacer.WaitUntil(deadline, new ActionBatchMetrics(0, 0, 0, 0, 0));
+                totalLatenessMs += metrics.DeadlineLatenessMs;
+                deadline = TickPacer.Next(deadline, Stopwatch.GetTimestamp());
+            }
+
+            sw.Stop();
+            double avgLatenessMs = totalLatenessMs / ticks;
+            Assert.InRange(sw.ElapsedMilliseconds, 930, 1150);
+            Assert.True(avgLatenessMs < 3.0, $"Expected average deadline lateness < 3.0 ms, got {avgLatenessMs:F2} ms.");
+        }
+
+        [Fact]
         public void TryEnqueueGameplay_RespectsCustomLimitAndReleasesBatchQuotaAfterDrain()
         {
             var bounded = new ThreadManager(gameplayLimit: 4);

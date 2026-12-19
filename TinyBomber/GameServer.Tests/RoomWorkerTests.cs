@@ -312,9 +312,10 @@ public sealed class RoomWorkerTests
         if (corruptOwnership)
         {
             Assert.False(notificationAttempted);
-            Assert.Same(old, slot.tcp);
-            Assert.Same(room, slot.Room);
-            Assert.Contains(slot, room.Members);
+            Assert.NotSame(old, slot.tcp);
+            Assert.Null(old.Membership);
+            Assert.Null(slot.Room);
+            Assert.Null(slot.player);
             Assert.Same(worker, coordinator.OwnerOf(room.Id));
             return;
         }

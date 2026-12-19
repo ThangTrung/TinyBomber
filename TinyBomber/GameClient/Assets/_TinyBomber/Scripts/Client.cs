@@ -226,6 +226,7 @@ public class Client : MonoBehaviour
         {
             socket = new TcpClient(AddressFamily.InterNetwork)
             {
+                NoDelay = true,
                 ReceiveBufferSize = Constants.DATA_BUFFER_SIZE,
                 SendBufferSize = Constants.DATA_BUFFER_SIZE
             };

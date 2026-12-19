@@ -141,7 +141,7 @@ internal sealed partial class SimulatedClient : IAsyncDisposable
     {
         try
         {
-            tcp = new TcpClient(AddressFamily.InterNetwork);
+            tcp = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true };
             await tcp.ConnectAsync(address, Constants.PORT, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)

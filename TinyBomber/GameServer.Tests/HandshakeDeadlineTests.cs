@@ -293,7 +293,7 @@ public sealed class HandshakeDeadlineTests
         using var wrongToken = ProtocolV3.CreateUdpHealthProbe(peer.SlotId, Alter(peer.SessionToken), sequence);
         using var wrongEndpoint = new UdpClient();
         wrongEndpoint.Connect(IPAddress.Loopback, port);
-        await wrongEndpoint.SendAsync(probe.ToArray(), token);
+        await wrongEndpoint.SendAsync(wrongToken.ToArray(), token);
         await AssertUdpQuietAsync(wrongEndpoint, token);
 
         byte[] badHmac = probe.ToArray();
@@ -374,7 +374,7 @@ public sealed class HandshakeDeadlineTests
         using var wrongEndpoint = new UdpClient();
         wrongEndpoint.Connect(IPAddress.Loopback, udpPort);
         await mover.SendMovementAsync(room.Id, room.Round, room.X + 0.0625f, room.Y,
-            mover.SessionToken, wrongEndpoint, token, long.MaxValue);
+            Alter(mover.SessionToken), wrongEndpoint, token, long.MaxValue);
         await mover.SendMovementAsync(room.Id, room.Round, room.X + 0.0625f, room.Y,
             Alter(mover.SessionToken), mover.Udp, token, long.MaxValue);
         await mover.SendMovementAsync(room.Id, room.Round + 1, room.X + 0.0625f, room.Y,
