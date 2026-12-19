@@ -440,5 +440,93 @@ namespace GameServer.Tests
             // Assert
             Assert.Equal(1000, successCount);
         }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(15)]
+        [InlineData(16)]
+        [InlineData(17)]
+        [InlineData(31)]
+        [InlineData(32)]
+        [InlineData(64)]
+        public void Encrypt_MatchesStandardAesCbcPkcs7AndHmacWireFormat(int payloadBytes)
+        {
+            byte[] payload = new byte[payloadBytes];
+            for (int i = 0; i < payloadBytes; i++) payload[i] = (byte)(i * 31 + 7);
+
+            byte[] wire;
+            using (var packet = new Packet())
+            {
+                packet.Write(payload);
+                packet.WriteLength();
+                packet.EncryptPayload();
+                wire = packet.ToArray();
+            }
+
+            int declaredLen = BitConverter.ToInt32(wire, 0);
+            Assert.Equal(wire.Length - 4, declaredLen);
+
+            byte[] iv = new byte[Constants.AES_IV_SIZE];
+            Buffer.BlockCopy(wire, 4, iv, 0, Constants.AES_IV_SIZE);
+            int cipherLen = declaredLen - Constants.AES_IV_SIZE - Constants.HMAC_SIZE;
+            byte[] cipher = new byte[cipherLen];
+            Buffer.BlockCopy(wire, 4 + Constants.AES_IV_SIZE, cipher, 0, cipherLen);
+            byte[] wireHmac = new byte[Constants.HMAC_SIZE];
+            Buffer.BlockCopy(wire, 4 + Constants.AES_IV_SIZE + cipherLen, wireHmac, 0, Constants.HMAC_SIZE);
+
+            using (var hmac = new System.Security.Cryptography.HMACSHA256(Constants.ENCRYPTION_KEY))
+            {
+                byte[] expectedHmac = hmac.ComputeHash(wire, 4, Constants.AES_IV_SIZE + cipherLen);
+                Assert.Equal(expectedHmac, wireHmac);
+            }
+
+            using (var aes = System.Security.Cryptography.Aes.Create())
+            {
+                aes.Key = Constants.ENCRYPTION_KEY;
+                aes.IV = iv;
+                aes.Mode = System.Security.Cryptography.CipherMode.CBC;
+                aes.Padding = System.Security.Cryptography.PaddingMode.PKCS7;
+                using var decryptor = aes.CreateDecryptor();
+                byte[] decrypted = decryptor.TransformFinalBlock(cipher, 0, cipher.Length);
+                Assert.Equal(payload, decrypted);
+            }
+
+            using (var rx = new Packet(wire))
+            {
+                rx.DecryptPayload();
+                Assert.Equal(declaredLen, rx.ReadInt());
+                Assert.Equal(payload, rx.ReadBytes(payloadBytes));
+                Assert.Equal(0, rx.UnreadLength());
+            }
+        }
+
+        [Fact]
+        public void Encrypt_Decrypt_ConcurrentThreads_ThreadStaticSafe()
+        {
+            System.Threading.Tasks.Parallel.For(0, 8, worker =>
+            {
+                for (int i = 0; i < 200; i++)
+                {
+                    using var tx = new Packet((int)ServerPackets.playerPosition);
+                    tx.Write(worker);
+                    tx.Write(i);
+                    tx.Write((float)(worker * 100 + i));
+                    tx.Write($"W{worker}_{i}");
+                    tx.WriteLength();
+                    tx.EncryptPayload();
+                    byte[] wire = tx.ToArray();
+
+                    using var rx = new Packet(wire);
+                    rx.DecryptPayload();
+                    rx.ReadInt();
+                    Assert.Equal((int)ServerPackets.playerPosition, rx.ReadInt());
+                    Assert.Equal(worker, rx.ReadInt());
+                    Assert.Equal(i, rx.ReadInt());
+                    Assert.Equal((float)(worker * 100 + i), rx.ReadFloat());
+                    Assert.Equal($"W{worker}_{i}", rx.ReadString());
+                }
+            });
+        }
     }
 }

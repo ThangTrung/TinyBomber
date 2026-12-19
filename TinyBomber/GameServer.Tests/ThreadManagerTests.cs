@@ -226,5 +226,36 @@ namespace GameServer.Tests
             Assert.InRange(sw.ElapsedMilliseconds, 930, 1150);
             Assert.True(avgLatenessMs < 3.0, $"Expected average deadline lateness < 3.0 ms, got {avgLatenessMs:F2} ms.");
         }
+
+        [Fact]
+        public void TryEnqueueGameplay_RespectsCustomLimitAndReleasesBatchQuotaAfterDrain()
+        {
+            var bounded = new ThreadManager(gameplayLimit: 4);
+            int executed = 0;
+            bool inFlightAccepted = true;
+
+            Assert.True(bounded.TryEnqueueGameplay(() =>
+            {
+                executed++;
+                inFlightAccepted = bounded.TryEnqueueGameplay(() => executed = -1);
+            }));
+            for (int i = 1; i < 4; i++)
+                Assert.True(bounded.TryEnqueueGameplay(() => executed++));
+
+            Assert.False(bounded.TryEnqueueGameplay(() => executed = -1));
+            Assert.Equal(4, bounded.GameplayPeak);
+            Assert.Equal(1, bounded.GameplayRejected);
+
+            var batch = bounded.DrainActions();
+            Assert.Equal(4, batch.Succeeded);
+            Assert.Equal(4, executed);
+            Assert.False(inFlightAccepted);
+            Assert.Equal(2, bounded.GameplayRejected);
+
+            for (int i = 0; i < 4; i++)
+                Assert.True(bounded.TryEnqueueGameplay(() => executed++));
+            Assert.Equal(4, bounded.DrainActions().Succeeded);
+            Assert.Equal(8, executed);
+        }
     }
 }
