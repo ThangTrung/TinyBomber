@@ -202,6 +202,13 @@ internal static class Program
             finally { await Task.WhenAll(clients.Skip(disposed).Select(client => client.DisposeAsync().AsTask())); }
 
             long sent = counts.Sum(count => (long)count.Sent);
+            long totalOwnerAcks = counts.Sum(count => (long)count.OwnerAcks);
+            var aggregateAck = new LatencyHistogram();
+            var aggregatePeer = new LatencyHistogram();
+            foreach (var client in clients) client.Trace.MergeLatenciesInto(aggregateAck, aggregatePeer);
+            var udpOrdering = clients.Select(client => client.ReadUdpOrderingStats()).ToArray();
+            long totalUdpPosReceived = udpOrdering.Sum(stat => stat.Received);
+            long totalUdpOutOfOrder = udpOrdering.Sum(stat => stat.OutOfOrder);
             bool success = completed && errors.Total == 0 && !stop.IsCancellationRequested;
             var summary = new
             {
@@ -253,6 +260,17 @@ internal static class Program
                     ReceiveErrors = udpHealth.Sum(health => health.ReceiveErrors),
                     DegradedClients = udpHealth.Count(health => health.IsDegraded),
                     UnavailableSockets = udpHealth.Count(health => health.SocketUnavailable)
+                },
+                AggregateSummary = new
+                {
+                    OwnerAck = aggregateAck.Summary(),
+                    PeerApply = aggregatePeer.Summary(),
+                    UdpMovementSent = sent,
+                    UdpOwnerAcksReceived = totalOwnerAcks,
+                    UdpPacketLossPercent = sent > 0 ? 100.0 * Math.Max(0, sent - totalOwnerAcks) / sent : (double?)null,
+                    UdpPositionDatagramsReceived = totalUdpPosReceived,
+                    UdpOutOfOrderPackets = totalUdpOutOfOrder,
+                    UdpOutOfOrderPercent = totalUdpPosReceived > 0 ? 100.0 * totalUdpOutOfOrder / totalUdpPosReceived : (double?)null
                 },
                 Latency = clients.Select(c => new { Client = c.ReadState().Id, Samples = c.Trace.Latencies() }),
                 Combat = clients.Select(c => c.CombatReport()),

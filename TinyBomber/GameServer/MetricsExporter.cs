@@ -6,13 +6,16 @@ namespace GameServer;
 
 internal sealed record MetricsExporterStatus(
     long DroppedSnapshots, long PendingSnapshots,
-    long LastCsvSampleId, bool CsvFilesClosed, string? CsvError);
+    long LastCsvSampleId, bool CsvFilesClosed, string? CsvError,
+    double? GameplayWorkP95Ms = null, double? GameplayWorkP99Ms = null,
+    double? HeartbeatRttP95Ms = null, double? HeartbeatRttP99Ms = null);
 
 internal sealed record MetricsExporterStopResult(bool Completed, MetricsExporterStatus Status);
 
 internal sealed class MetricsExporter
 {
     internal const int QueueCapacity = 64;
+    private const int MaxSessionSamples = 100_000;
     private readonly Channel<ServerMetricsSnapshot> queue = Channel.CreateBounded<ServerMetricsSnapshot>(
         new BoundedChannelOptions(QueueCapacity)
         {
@@ -28,6 +31,10 @@ internal sealed class MetricsExporter
     private long lastCsvSampleId;
     private int csvFilesClosed;
     private string? csvError;
+    private readonly List<double> sessionWorkSamples = new(1024);
+    private readonly List<double> sessionRttSamples = new(1024);
+    private long lastRttCutoff;
+    private double? sessionWorkP95, sessionWorkP99, sessionRttP95, sessionRttP99;
 
     internal string ServerCsvPath { get; }
     internal string RoomCsvPath { get; }
@@ -59,7 +66,8 @@ internal sealed class MetricsExporter
     internal MetricsExporterStatus ReadStatus() => new(
         Interlocked.Read(ref dropped), Interlocked.Read(ref pending),
         Interlocked.Read(ref lastCsvSampleId),
-        Volatile.Read(ref csvFilesClosed) != 0, Volatile.Read(ref csvError));
+        Volatile.Read(ref csvFilesClosed) != 0, Volatile.Read(ref csvError),
+        sessionWorkP95, sessionWorkP99, sessionRttP95, sessionRttP99);
 
     internal async Task<MetricsExporterStopResult> StopAsync(TimeSpan? timeout = null)
     {
@@ -81,8 +89,11 @@ internal sealed class MetricsExporter
         var status = result.Status;
         string csv = status.CsvError != null ? $"lỗi {status.CsvError}"
             : status.CsvFilesClosed ? "đã flush/đóng" : "chưa xác nhận flush/đóng";
+        static string Fmt(double? v) => v.HasValue ? v.Value.ToString("F2", CultureInfo.InvariantCulture) : "n/a";
         return $"[METRICS] shutdown={(result.Completed ? "worker hoàn tất" : "TIMEOUT khi chờ exporter")} " +
-            $"pending={status.PendingSnapshots} dropped={status.DroppedSnapshots} CSV={csv}";
+            $"pending={status.PendingSnapshots} dropped={status.DroppedSnapshots} CSV={csv} " +
+            $"work_p95_ms={Fmt(status.GameplayWorkP95Ms)} work_p99_ms={Fmt(status.GameplayWorkP99Ms)} " +
+            $"rtt_p95_ms={Fmt(status.HeartbeatRttP95Ms)} rtt_p99_ms={Fmt(status.HeartbeatRttP99Ms)}";
     }
 
     private (TextWriter Server, TextWriter Rooms, TextWriter Workers) OpenCsv()
@@ -128,6 +139,7 @@ internal sealed class MetricsExporter
                 try
                 {
                     if (lastSampleId.HasValue && snapshot.SampleId <= lastSampleId) continue;
+                    RecordSessionSamples(snapshot);
                     long droppedAtWrite = Interlocked.Read(ref dropped);
                     if (csvError == null)
                     {
@@ -153,10 +165,60 @@ internal sealed class MetricsExporter
         }
         finally
         {
+            FinalizeSessionSummary();
             bool serverClosed = CloseCsv(server);
             bool roomsClosed = CloseCsv(rooms);
             bool workersClosed = CloseCsv(workers);
             if (serverClosed && roomsClosed && workersClosed) Volatile.Write(ref csvFilesClosed, 1);
+        }
+    }
+
+    private void RecordSessionSamples(ServerMetricsSnapshot snapshot)
+    {
+        if (sessionWorkSamples.Count < MaxSessionSamples)
+        {
+            bool anyWorkerWork = false;
+            foreach (var w in snapshot.Workers)
+            {
+                if (w.Stale || w.Timing?.WorkMs is not { Count: > 0 } works) continue;
+                anyWorkerWork = true;
+                for (int i = 0; i < works.Count && sessionWorkSamples.Count < MaxSessionSamples; i++)
+                    sessionWorkSamples.Add(works[i]);
+            }
+            if (!anyWorkerWork && snapshot.Timing?.WorkMs is { Count: > 0 } fallbackWorks)
+            {
+                for (int i = 0; i < fallbackWorks.Count && sessionWorkSamples.Count < MaxSessionSamples; i++)
+                    sessionWorkSamples.Add(fallbackWorks[i]);
+            }
+        }
+
+        if (snapshot.RecentRtt.Count > 0 && sessionRttSamples.Count < MaxSessionSamples)
+        {
+            long maxTs = lastRttCutoff;
+            for (int i = 0; i < snapshot.RecentRtt.Count && sessionRttSamples.Count < MaxSessionSamples; i++)
+            {
+                var rtt = snapshot.RecentRtt[i];
+                if (rtt.Timestamp <= lastRttCutoff) continue;
+                sessionRttSamples.Add(rtt.Milliseconds);
+                if (rtt.Timestamp > maxTs) maxTs = rtt.Timestamp;
+            }
+            lastRttCutoff = maxTs;
+        }
+    }
+
+    private void FinalizeSessionSummary()
+    {
+        if (sessionWorkSamples.Count > 0)
+        {
+            sessionWorkSamples.Sort();
+            sessionWorkP95 = TickWindow.Quantile(sessionWorkSamples, 0.95);
+            sessionWorkP99 = TickWindow.Quantile(sessionWorkSamples, 0.99);
+        }
+        if (sessionRttSamples.Count > 0)
+        {
+            sessionRttSamples.Sort();
+            sessionRttP95 = TickWindow.Quantile(sessionRttSamples, 0.95);
+            sessionRttP99 = TickWindow.Quantile(sessionRttSamples, 0.99);
         }
     }
 
@@ -177,11 +239,13 @@ internal sealed class MetricsExporter
     private static string Describe(Exception error) => $"{error.GetType().Name}: {error.Message}";
     internal const string WorkerCsvHeader =
         "sample_id,timestamp_utc,worker_id,worker_sample_utc,stale,rooms,members,tick_rate_per_second," +
-        "waiting_actions,gameplay_peak,gameplay_rejected_total,tick_interval_p95_ms,tick_interval_p99_ms,tick_intervals_ms";
+        "waiting_actions,gameplay_peak,gameplay_rejected_total,tick_interval_p95_ms,tick_interval_p99_ms," +
+        "gameplay_work_p95_ms,gameplay_work_p99_ms,tick_intervals_ms";
 
     internal static string FormatWorkerCsv(ServerMetricsSnapshot s, WorkerMetrics w) =>
         CsvRow(s.SampleId, s.TimestampUtc, w.Id, w.SampleUtc, w.Stale, w.Rooms, w.Members, w.TickRate,
-            w.WaitingActions, w.GameplayPeak, w.GameplayRejected, w.Timing?.P95Ms, w.Timing?.P99Ms, Intervals(w.Timing));
+            w.WaitingActions, w.GameplayPeak, w.GameplayRejected, w.Timing?.P95Ms, w.Timing?.P99Ms,
+            w.GameplayWorkP95Ms, w.GameplayWorkP99Ms, Intervals(w.Timing));
 
     private static string? Intervals(TickWindow? timing) => timing == null ? null :
         string.Join("|", timing.IntervalsMs.Select(ms => ms.ToString("F4", CultureInfo.InvariantCulture)));
@@ -193,14 +257,14 @@ internal sealed class MetricsExporter
         "sample_id,timestamp_utc,window_seconds,connections,ready_clients,rooms,waiting_rooms,playing_rooms,finished_rooms," +
         "room_members,round_participants,active_players,alive_players,waiting_actions,largest_action_batch,successful_actions,failed_actions," +
         "action_samples,action_avg_ms,action_max_ms,room_update_samples,room_update_avg_ms,room_update_max_ms," +
-        "gameplay_work_samples,gameplay_work_avg_ms,gameplay_work_max_ms,sleep_samples,sleep_avg_ms,sleep_max_ms," +
+        "gameplay_work_samples,gameplay_work_avg_ms,gameplay_work_max_ms,gameplay_work_p95_ms,gameplay_work_p99_ms,sleep_samples,sleep_avg_ms,sleep_max_ms," +
         "tick_interval_samples,tick_interval_avg_ms,tick_interval_max_ms,non_sleep_wall_samples,non_sleep_wall_avg_ms,non_sleep_wall_max_ms," +
         "tick_rate_per_second,snapshot_capture_ms,process_timestamp_utc,cpu_percent_total_logical_capacity,logical_processors," +
         "working_set_bytes,process_query_ms,process_sample_age_ms,process_error," +
         "tcp_received_bytes,tcp_completed_write_bytes,tcp_send_errors,udp_received_bytes,udp_completed_send_bytes,udp_send_errors," +
         "network_interval_seconds,tcp_received_bytes_per_second,tcp_completed_write_bytes_per_second," +
         "udp_received_bytes_per_second,udp_completed_send_bytes_per_second,dropped_snapshots," +
-        "tcp_queue_depth,tcp_queue_high_water,tcp_in_flight,heartbeat_rtt_samples,heartbeat_rtt_total_ms," +
+        "tcp_queue_depth,tcp_queue_high_water,tcp_in_flight,heartbeat_rtt_samples,heartbeat_rtt_total_ms,heartbeat_rtt_p95_ms,heartbeat_rtt_p99_ms," +
         "private_bytes,managed_bytes,gc_gen0,gc_gen1,gc_gen2,threads,handles,requested_sleep_avg_ms," +
         "sleep_overshoot_avg_ms,deadline_lateness_avg_ms,work_overruns,interval_overruns,tick_intervals_ms," +
         string.Join(",", EventMetrics.Names);
@@ -215,7 +279,7 @@ internal sealed class MetricsExporter
             s.ActivePlayers, s.AlivePlayers, s.WaitingActions, s.LargestActionBatch, s.SuccessfulActions, s.FailedActions,
             s.ActionProcessingMs.Samples, s.ActionProcessingMs.Average, s.ActionProcessingMs.Maximum,
             s.RoomUpdateMs.Samples, s.RoomUpdateMs.Average, s.RoomUpdateMs.Maximum,
-            s.GameplayWorkMs.Samples, s.GameplayWorkMs.Average, s.GameplayWorkMs.Maximum,
+            s.GameplayWorkMs.Samples, s.GameplayWorkMs.Average, s.GameplayWorkMs.Maximum, s.GameplayWorkMs.P95, s.GameplayWorkMs.P99,
             s.SleepElapsedMs.Samples, s.SleepElapsedMs.Average, s.SleepElapsedMs.Maximum,
             s.TickIntervalMs.Samples, s.TickIntervalMs.Average, s.TickIntervalMs.Maximum,
             s.TickNonSleepWallMs.Samples, s.TickNonSleepWallMs.Average, s.TickNonSleepWallMs.Maximum,
@@ -226,6 +290,7 @@ internal sealed class MetricsExporter
             s.Network?.IntervalSeconds, r?.TcpReceivedBytesPerSecond, r?.TcpCompletedWriteBytesPerSecond,
             r?.UdpReceivedBytesPerSecond, r?.UdpCompletedSendBytesPerSecond, dropped,
             s.Transport?.Pending, s.Transport?.HighWater, s.Transport?.InFlight, s.Transport?.HeartbeatSamples, s.Transport?.HeartbeatTotalMs,
+            s.Transport?.HeartbeatP95Ms, s.Transport?.HeartbeatP99Ms,
             p?.Resources?.PrivateBytes, p?.Resources?.ManagedBytes, p?.Resources?.Gen0, p?.Resources?.Gen1, p?.Resources?.Gen2,
             p?.Resources?.Threads, p?.Resources?.Handles, s.Timing?.RequestedSleepAvgMs, s.Timing?.SleepOvershootAvgMs,
             s.Timing?.DeadlineLatenessAvgMs, s.Timing?.WorkOverruns, s.Timing?.IntervalOverruns,

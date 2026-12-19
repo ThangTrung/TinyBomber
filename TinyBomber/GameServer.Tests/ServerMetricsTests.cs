@@ -19,11 +19,15 @@ public sealed class ServerMetricsTests
         var first = Publish(metrics, t);
         Assert.Equal(35d, first.Timing!.P50Ms!.Value, 4);
         Assert.Equal(80d, first.Timing.P99Ms!.Value, 4);
+        Assert.Equal(3d, first.GameplayWorkMs.P95!.Value, 4);
+        Assert.Equal(3d, first.GameplayWorkMs.P99!.Value, 4);
         Assert.Equal(3, first.Timing.IntervalOverruns);
         Assert.Equal(1, first.Timing.WorkOverruns);
         Assert.Equal(2, first.Timing.SleepOvershootAvgMs);
         var next = Publish(metrics, t + 1);
         Assert.Null(next.Timing!.P95Ms);
+        Assert.Null(next.GameplayWorkMs.P95);
+        Assert.Null(next.GameplayWorkMs.P99);
         Assert.Equal(5, first.Timing.IntervalsMs.Count);
     }
 

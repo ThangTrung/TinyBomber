@@ -68,7 +68,7 @@ namespace GameServer
             if (slot.tcp != connection || slot.udp != udp || !slot.IsReady ||
                 !endpoint.Equals(udp.endPoint) || !HasToken(connection, token)) return;
 
-            PlayerMovement(slot, roomId, roundId, x, y, moveSeq, now);
+            PlayerMovement(slot, roomId, roundId, x, y, moveSeq, now, viaUdp: true);
         }
 
         internal static void UdpHealthProbe(Client slot, Client.TCP connection, Client.UDP udp, IPEndPoint endpoint,
@@ -84,7 +84,7 @@ namespace GameServer
             connection.SessionToken is byte[] expected && CryptographicOperations.FixedTimeEquals(expected, token);
 
         public static void PlayerMovement(Client slot, int roomId, int roundId, float x, float y,
-            long moveSeq, long? now = null)
+            long moveSeq, long? now = null, bool viaUdp = false)
         {
             if (!slot.IsReady || slot.tcp.SessionToken == null ||
                 slot.Room is not GameLogic room || !room.AcceptsInput(slot, roomId, roundId))
@@ -96,6 +96,12 @@ namespace GameServer
             Player player = slot.player!;
             if (!player.TryMarkMovementProcessed(moveSeq))
             {
+                // A TCP tail-retry for a move already accepted via UDP still needs a reliable owner ACK.
+                if (!viaUdp && moveSeq == player.LastAcceptedMoveSeq && moveSeq > player.LastReliableAckSeq)
+                {
+                    ServerSend.AcknowledgeMovement(room, slot, player, viaUdp: false);
+                    return;
+                }
                 EventMetrics.Record(ServerEvent.MoveStale);
                 return;
             }
@@ -106,8 +112,7 @@ namespace GameServer
             {
                 EventMetrics.Record(ServerEvent.MoveAccepted);
                 player.AcceptMovement(x, y, moveSeq, appliedAt);
-                ServerSend.AcknowledgeMovement(room, slot, player);
-                ServerSend.BroadcastPlayerPosition(room, player);
+                ServerSend.AcknowledgeMovement(room, slot, player, viaUdp);
             }
             else
             {

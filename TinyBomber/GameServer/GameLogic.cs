@@ -111,6 +111,8 @@ namespace GameServer
             if (bombs.Any(b => b.Col == col && b.Row == row) ||
                 ActiveBombCount(player) >= player.maxActiveBombs) return;
 
+            if (player.TryTakeDirtyPositionBroadcast())
+                ServerSend.BroadcastPlayerPosition(this, player);
             bombs.Add(new Bomb(player, col, row, player.blastRange,
                 (placedAt ?? Stopwatch.GetTimestamp()) + 2 * Stopwatch.Frequency));
             EventMetrics.Record(ServerEvent.BombPlaced);
@@ -215,6 +217,8 @@ namespace GameServer
                 for (int i = 0; i < aliveCache.Count; i++)
                 {
                     var player = aliveCache[i];
+                    if (player.TryTakeDirtyPositionBroadcast())
+                        ServerSend.BroadcastPlayerPosition(this, player);
                     if (player.TryTakeFinalPositionRefresh(now, finalPositionIdleDelay))
                         ServerSend.RefreshFinalPeerPosition(this, player);
                 }

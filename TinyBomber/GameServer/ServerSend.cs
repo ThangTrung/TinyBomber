@@ -208,11 +208,20 @@ namespace GameServer
             SendTCPData(recipient.tcp, packet);
         }
 
-        internal static void AcknowledgeMovement(GameLogic room, Client owner, Player player)
+        internal static void AcknowledgeMovement(GameLogic room, Client owner, Player player, bool viaUdp = false)
         {
+            EventMetrics.Record(ServerEvent.OwnerAck);
+            if (viaUdp && owner.UdpConfirmed && owner.tcp.SessionToken is byte[] token && owner.udp.endPoint != null)
+            {
+                using var udpAck = ProtocolV4.CreateUdpPlayerPosition(token, room.Id, room.RoundId, player.id,
+                    player.LastAcceptedMoveSeq, player.x, player.y);
+                owner.udp.SendData(udpAck);
+                return;
+            }
+
             using var packet = ProtocolV4.CreateTcpPlayerPosition(room.Id, room.RoundId, player.id,
                 player.LastAcceptedMoveSeq, player.x, player.y);
-            EventMetrics.Record(ServerEvent.OwnerAck);
+            player.MarkReliableAck(player.LastAcceptedMoveSeq);
             owner.tcp.SendData(packet);
         }
 

@@ -491,6 +491,17 @@ namespace GameServer
                             transport.HeartbeatTotalMs + tcp.HeartbeatTotalMs);
                     }
                 }
+                if (exporter != null && rtts.Count > 0)
+                {
+                    var sortedRtt = new double[rtts.Count];
+                    for (int i = 0; i < rtts.Count; i++) sortedRtt[i] = rtts[i].Milliseconds;
+                    Array.Sort(sortedRtt);
+                    transport = transport with
+                    {
+                        HeartbeatP95Ms = TickWindow.Quantile(sortedRtt, 0.95),
+                        HeartbeatP99Ms = TickWindow.Quantile(sortedRtt, 0.99)
+                    };
+                }
                 var roomsByWorker = current.ToDictionary(pair => pair.Key, pair =>
                     pair.Value.Rooms.Select(room => room.CountMembers(routes)).Where(room => room.Members > 0).ToArray());
                 var slowest = current.Values.Where(sample => sample.TickRate.HasValue).MinBy(sample => sample.TickRate)
@@ -515,7 +526,8 @@ namespace GameServer
                         roomsByWorker.TryGetValue(w.Id, out var rooms);
                         return new WorkerMetrics(w.Id, w.Sample?.TimestampUtc, sample?.TickRate == null, sample?.TickRate,
                             rooms?.Length ?? 0, rooms?.Sum(room => room.Members) ?? 0, sample?.WaitingActions ?? 0,
-                            w.Sample?.GameplayPeak ?? 0, w.Sample?.GameplayRejected ?? 0, sample?.Timing);
+                            w.Sample?.GameplayPeak ?? 0, w.Sample?.GameplayRejected ?? 0, sample?.Timing,
+                            sample?.GameplayWorkMs.P95, sample?.GameplayWorkMs.P99);
                     }).ToArray()),
                     SnapshotCaptureMs = Stopwatch.GetElapsedTime(captureStarted).TotalMilliseconds
                 };

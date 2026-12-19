@@ -9,7 +9,7 @@ namespace GameServer
         private const double MovementRefillPerSecond = 4.0001;
         private const double MovementCreditMargin = 0.00001;
         private const double InitialMovementCredit = 0.08 + MovementCreditMargin;
-        private const double MaximumMovementCredit = 0.32 + MovementCreditMargin;
+        private const double MaximumMovementCredit = 0.72 + MovementCreditMargin;
 
         public int id;
         public string username;
@@ -22,6 +22,8 @@ namespace GameServer
 
         internal long LastProcessedMoveSeq { get; private set; }
         internal long LastAcceptedMoveSeq { get; private set; }
+        internal long LastReliableAckSeq { get; private set; }
+        private bool positionBroadcastDirty;
         private long? lastMoveAwaitingRefresh;
 
         private static readonly (float x, float y)[] SpawnPoints = new[]
@@ -57,7 +59,20 @@ namespace GameServer
             x = targetX;
             y = targetY;
             LastAcceptedMoveSeq = moveSeq;
+            positionBroadcastDirty = true;
             lastMoveAwaitingRefresh = acceptedAt;
+        }
+
+        internal void MarkReliableAck(long moveSeq)
+        {
+            if (moveSeq > LastReliableAckSeq) LastReliableAckSeq = moveSeq;
+        }
+
+        internal bool TryTakeDirtyPositionBroadcast()
+        {
+            if (!positionBroadcastDirty) return false;
+            positionBroadcastDirty = false;
+            return true;
         }
 
         internal bool TryTakeFinalPositionRefresh(long now, TimeSpan idleDelay)
