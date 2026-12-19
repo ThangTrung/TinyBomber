@@ -1,13 +1,8 @@
 using System;
-using System.Buffers.Binary;
 using System.IO;
 
 namespace GameShared
 {
-    /// <summary>
-    /// V3 bootstrap and health packets. Create methods seal the full wire frame.
-    /// Read methods consume authenticated plaintext positioned at the packet ID.
-    /// </summary>
     public static class ProtocolV3
     {
         public const int Version = 3;
@@ -40,53 +35,32 @@ namespace GameShared
         public static (byte[] Token, long Sequence) ReadUdpHealthEcho(Packet packet) =>
             ReadUdpHealth(packet, (int)ServerPackets.udpHealthEcho);
 
-        /// <summary>
-        /// Opens a server datagram for v3 dispatch. Client datagrams use the same envelope sizes as v2.
-        /// </summary>
         public static Packet OpenServerDatagram(byte[] datagram)
         {
             if (datagram.Length != UdpHealthEchoWireBytes)
                 return ProtocolV2.OpenServerDatagram(datagram);
 
-            if (BinaryPrimitives.ReadInt32LittleEndian(datagram) != datagram.Length - sizeof(int))
-                throw new InvalidDataException("UDP frame length does not match the datagram.");
-
-            var packet = new Packet(datagram);
-            try
-            {
-                packet.DecryptPayload();
-                packet.ReadInt();
-                return packet;
-            }
-            catch (Exception ex)
-            {
-                packet.Dispose();
-                throw new InvalidDataException("Invalid encrypted UDP frame.", ex);
-            }
+            return ProtocolV2.OpenFrame(datagram);
         }
 
         private static Packet CreateUdpHealthFrame(int packetId, byte[] token, long sequence, int? slotId = null)
         {
-            if (token == null || token.Length != ProtocolV2.SessionTokenBytes)
-                throw new ArgumentException("Expected exactly 16 session token bytes.", nameof(token));
+            if (sequence <= 0)
+                throw new ArgumentOutOfRangeException(nameof(sequence), "Health sequence must be positive.");
 
-            return CreateSequenceFrame(packetId, sequence, token, slotId);
+            Packet packet = ProtocolV2.CreateTokenPacket(packetId, token);
+            packet.Write(sequence);
+            return ProtocolV2.Seal(packet, slotId);
         }
 
-        private static Packet CreateSequenceFrame(int packetId, long sequence, byte[]? token = null, int? slotId = null)
+        private static Packet CreateSequenceFrame(int packetId, long sequence)
         {
             if (sequence <= 0)
                 throw new ArgumentOutOfRangeException(nameof(sequence), "Health sequence must be positive.");
 
-            var sequenceBytes = new byte[sizeof(long)];
-            BinaryPrimitives.WriteInt64LittleEndian(sequenceBytes, sequence);
             var packet = new Packet(packetId);
-            if (token != null) packet.Write(token);
-            packet.Write(sequenceBytes);
-            packet.WriteLength();
-            packet.EncryptPayload();
-            if (slotId.HasValue) packet.InsertInt(slotId.Value);
-            return packet;
+            packet.Write(sequence);
+            return ProtocolV2.Seal(packet);
         }
 
         private static long ReadHeartbeat(Packet packet, int packetId)
@@ -109,7 +83,7 @@ namespace GameShared
 
         private static long ReadSequence(Packet packet)
         {
-            long sequence = BinaryPrimitives.ReadInt64LittleEndian(packet.ReadBytes(sizeof(long)));
+            long sequence = packet.ReadLong();
             if (sequence <= 0)
                 throw new InvalidDataException("Health sequence must be positive.");
 

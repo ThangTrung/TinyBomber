@@ -2,10 +2,10 @@ using System.Diagnostics;
 
 namespace GameShared
 {
-    /// <summary>Client liveness state. The connection owner serializes calls and supplies monotonic timestamps.</summary>
     public sealed class HeartbeatWatchdog
     {
-        private static readonly long Timeout = 25 * Stopwatch.Frequency;
+        private const int TimeoutSeconds = 25;
+        private static readonly long Timeout = TimeoutSeconds * Stopwatch.Frequency;
         private long lastSequence;
 
         public long? Deadline { get; private set; }

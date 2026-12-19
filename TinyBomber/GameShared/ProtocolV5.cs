@@ -11,7 +11,6 @@ namespace GameShared
         public static Packet CreateServerHello(int slot) => ProtocolV2.CreateServerHello(slot, Version);
         public static Packet CreateClientHello(int slot, string name) => ProtocolV2.CreateClientHello(slot, name, Version);
 
-        // Called after TCP authentication, with the reader positioned after the packet ID.
         public static (int Room, int Round, int Col, int Row, int Actor, int Capacity) ReadBombUp(Packet packet, ServerPackets type)
         {
             bool collected = type == ServerPackets.bombUpCollected;

@@ -10,7 +10,6 @@ namespace GameShared
         private byte[]? frame;
         private int buffered;
 
-        // One reader per TCP connection. Only its receive callback feeds bytes.
         public void Feed(ReadOnlySpan<byte> input, Action<byte[]> onFrame)
         {
             while (!input.IsEmpty)
@@ -28,7 +27,7 @@ namespace GameShared
                     int length = BitConverter.ToInt32(header, 0);
                     int overhead = Constants.AES_IV_SIZE + Constants.HMAC_SIZE;
                     if (length <= overhead || length > MaxPayloadLength ||
-                        (length - overhead) % 16 != 0)
+                        (length - overhead) % Constants.AES_BLOCK_SIZE != 0)
                         throw new InvalidDataException($"Invalid TCP payload length: {length}");
 
                     frame = new byte[header.Length + length];

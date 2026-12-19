@@ -15,7 +15,7 @@ internal readonly record struct Position(float X, float Y)
 
 internal sealed class MovementPath
 {
-    internal const float Speed = 5f; // PlayerController uses 5 units/s and Unity's 0.02 s fixed timestep.
+    internal const float Speed = 5f;
     internal const float MaxStep = Speed * 0.02f;
     private const float SideStep = 0.07f;
     private const float LaneStep = 0.000004f;

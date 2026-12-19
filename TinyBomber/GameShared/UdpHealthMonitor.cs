@@ -3,7 +3,6 @@ using System.Diagnostics;
 
 namespace GameShared
 {
-    /// <summary>UDP health state for one session. The owner serializes calls and supplies monotonic time.</summary>
     public sealed class UdpHealthMonitor
     {
         private static readonly long ProbeInterval = 5 * Stopwatch.Frequency;

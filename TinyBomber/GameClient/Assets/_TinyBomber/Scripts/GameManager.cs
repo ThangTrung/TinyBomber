@@ -81,7 +81,6 @@ public class GameManager : MonoBehaviour
     public int ActiveRoundId { get; private set; }
     public bool IsReady { get; private set; }
     public int GetRosterSlot(int playerId) => rosterSlots.TryGetValue(playerId, out int slot) ? slot : 0;
-    public IReadOnlyList<int> GetRosterSnapshot() => rosterOrder;
     public bool IsPlaying => phase == MatchPhase.Playing &&
         ActiveRoundId > 0 && ActiveRoundId == displayedRoundId;
     public bool CanControl => IsPlaying && !roomRequestPending && terrain != null && pendingSpawns.Count == 0 &&
@@ -246,7 +245,7 @@ public class GameManager : MonoBehaviour
         if (hudRoundId != ActiveRoundId)
         {
             hudRoundId = ActiveRoundId;
-            inGameHud.ShowRoster(GetRosterSnapshot(), GetRosterSlot, localId, GetPlayerBombCapacity);
+            inGameHud.ShowRoster(rosterOrder, GetRosterSlot, localId, GetPlayerBombCapacity);
             foreach (int playerId in rosterOrder)
                 if (!players.ContainsKey(playerId) && !pendingSpawns.Contains(playerId))
                     inGameHud.SetPlayerAlive(playerId, false, "Đã bị loại");
@@ -483,7 +482,6 @@ public class GameManager : MonoBehaviour
             displayedRoundId > roundId || (displayedRoundId == roundId && phase == MatchPhase.Finished) ||
             id == Client.instance.myId || !IsFinite(target)) return;
 
-        // Keep the newest snapshot only for a known member of this round. UDP can overtake spawn.
         if (!players.TryGetValue(id, out var player) && !pendingSpawns.Contains(id)) return;
         if (!movementOrdering.TryRecordPeer(id, sequence, target, reliable)) return;
 
@@ -508,7 +506,6 @@ public class GameManager : MonoBehaviour
         movementOrdering.QueueOwnerState(processed, accepted, position);
     }
 
-    // ThreadManager drains TCP callbacks in Update. Apply only the latest owner result at frame end.
     private void LateUpdate()
     {
         if (!IsPlaying || !Client.instance || !players.TryGetValue(Client.instance.myId, out var player) || !player) return;

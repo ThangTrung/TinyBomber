@@ -120,7 +120,6 @@ public class Client : MonoBehaviour
 
         try
         {
-            // Use the actual IPv4 peer selected by TCP, including when connecting by hostname.
             var server = (IPEndPoint)tcp.socket.Client.RemoteEndPoint;
             udp = new UDP(server.Address, tcp);
             udp.Connect();
@@ -433,7 +432,6 @@ public class Client : MonoBehaviour
                             new Vector2(correction.X, correction.Y));
                         return;
                     }
-                    if (_packetId == (int)ServerPackets.playerPosition) return;
                 }
                 _packet.ReadInt();
                 if (_packetId == (int)ServerPackets.welcome && instance.IsConnecting && instance.myId == 0)
@@ -570,7 +568,7 @@ public class Client : MonoBehaviour
 
             nextRegistrationAt = Time.unscaledTime + 1f;
             using var packet = ProtocolV2.CreateUdpRegistration(instance.myId, instance.tcp.SessionToken);
-            SendData(packet);
+            TrySendData(packet);
         }
 
         internal void StartHealth(long now) => health.Start(now);
@@ -578,16 +576,14 @@ public class Client : MonoBehaviour
         internal void UpdateHealth(long now)
         {
             health.Advance(now);
-            TrySendHealthProbe(now, scheduled: true);
+            TrySendHealthProbe(now);
             PublishHealth();
         }
 
-        internal bool TrySendHealthProbe() => TrySendHealthProbe(Stopwatch.GetTimestamp(), scheduled: false);
-
-        private bool TrySendHealthProbe(long now, bool scheduled)
+        private bool TrySendHealthProbe(long now)
         {
             if (!IsCurrent() || instance.IsConnecting || connection.SessionToken is not byte[] token ||
-                health.BeginProbe(now, scheduled) is not long sequence) return false;
+                health.BeginProbe(now, scheduled: true) is not long sequence) return false;
 
             using var probe = ProtocolV3.CreateUdpHealthProbe(instance.myId, token, sequence);
             long sentAt = Stopwatch.GetTimestamp();
@@ -601,8 +597,6 @@ public class Client : MonoBehaviour
             health.AbandonProbe(sequence);
             return false;
         }
-
-        public void SendData(Packet packet) => TrySendData(packet);
 
         internal bool TrySendData(Packet packet)
         {
@@ -628,7 +622,6 @@ public class Client : MonoBehaviour
             return false;
         }
 
-        // AsyncState owns this operation even after the wrapper is retired. No Unity API or retry on completion.
         private void CompleteSend(IAsyncResult result)
         {
             var sender = (UdpClient)result.AsyncState;
@@ -727,7 +720,6 @@ public class Client : MonoBehaviour
             }
             catch (InvalidDataException)
             {
-                // Drop this datagram on the I/O thread without waking the Unity main thread.
                 return;
             }
             catch (Exception ex)
@@ -793,7 +785,6 @@ public class Client : MonoBehaviour
             }
             catch (InvalidDataException)
             {
-                // Drop this datagram. The current UDP receive stays armed.
             }
             catch (Exception ex)
             {

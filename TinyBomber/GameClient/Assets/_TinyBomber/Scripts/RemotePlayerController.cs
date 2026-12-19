@@ -17,7 +17,7 @@ public class RemotePlayerController : MonoBehaviour
         targetPosition ??= (Vector2)transform.position;
     }
 
-    public void UpdatePosition(Vector2 newPos, bool reliable = false)
+    public void UpdatePosition(Vector2 newPos, bool reliable)
     {
         targetPosition ??= (Vector2)transform.position;
         if (newPos.Equals(targetPosition.Value))
@@ -48,7 +48,6 @@ public class RemotePlayerController : MonoBehaviour
         }
         else if (finishAtTarget && !target.Equals((Vector2)transform.position))
         {
-            // Close the deadband on reliable delivery without setting IsMoving.
             transform.position = Vector2.MoveTowards(transform.position, target, 15f * Time.deltaTime);
         }
 

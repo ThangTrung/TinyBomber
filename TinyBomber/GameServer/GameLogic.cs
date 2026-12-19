@@ -20,6 +20,11 @@ namespace GameServer
         private readonly List<(int, int)> destroyedCache = new();
         private static readonly Comparison<Player> ComparePlayerById = (a, b) => a.id.CompareTo(b.id);
         private const int BombUpDropPercent = 25;
+        private const int BombFuseSeconds = 2;
+        private const int TileEmpty = 0;
+        private const int TileHardBlock = 1;
+        private const int TileSoftBlock = 2;
+        private const int SoftBlockSpawnPercent = 65;
         private readonly Random itemRandom;
         internal readonly HashSet<(int Col, int Row)> BombUps = new();
         private static readonly (int dx, int dy)[] directions = { (1, 0), (-1, 0), (0, 1), (0, -1) };
@@ -80,7 +85,7 @@ namespace GameServer
             for (int i = 0; i < participants.Length; i++)
             {
                 Client slot = participants[i];
-                slot.player = new Player(slot.id, slot.Username!, i, spawnedAt);
+                slot.player = new Player(slot.id, i, spawnedAt);
             }
             EventMetrics.Record(ServerEvent.RoundStart);
             Phase = MatchPhase.Playing;
@@ -107,14 +112,14 @@ namespace GameServer
 
             Player player = slot.player!;
             var (col, row) = WorldToGrid(player.x, player.y);
-            if (!InBounds(col, row) || mapData[col, row] != 0) return;
+            if (!InBounds(col, row) || mapData[col, row] != TileEmpty) return;
             if (bombs.Any(b => b.Col == col && b.Row == row) ||
                 ActiveBombCount(player) >= player.maxActiveBombs) return;
 
             if (player.TryTakeDirtyPositionBroadcast())
                 ServerSend.BroadcastPlayerPosition(this, player);
             bombs.Add(new Bomb(player, col, row, player.blastRange,
-                (placedAt ?? Stopwatch.GetTimestamp()) + 2 * Stopwatch.Frequency));
+                (placedAt ?? Stopwatch.GetTimestamp()) + BombFuseSeconds * Stopwatch.Frequency));
             EventMetrics.Record(ServerEvent.BombPlaced);
             ServerSend.BombPlaced(this, col, row);
         }
@@ -131,7 +136,6 @@ namespace GameServer
             }
 
             bool anyExploded = false;
-            // With a fixed fuse, insertion order is deadline order.
             if (bombs.Count > 0 && bombs[0].Deadline <= now)
             {
                 anyExploded = true;
@@ -151,11 +155,11 @@ namespace GameServer
                         for (int step = 1; step <= bomb.Range; step++)
                         {
                             int col = bomb.Col + dx * step, row = bomb.Row + dy * step;
-                            if (!InBounds(col, row) || mapData[col, row] == 1) break;
+                            if (!InBounds(col, row) || mapData[col, row] == TileHardBlock) break;
                             affectedCache.Add((col, row));
-                            if (mapData[col, row] == 2)
+                            if (mapData[col, row] == TileSoftBlock)
                             {
-                                mapData[col, row] = 0;
+                                mapData[col, row] = TileEmpty;
                                 destroyedCache.Add((col, row));
                                 brokenCache.Add((col, row));
                                 break;
@@ -253,7 +257,7 @@ namespace GameServer
             {1, 0, 1, 1, 0, 1, 1, 0, 0, 0, 1, 1, 0, 1, 1, 0, 1},
             {1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1},
             {1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1},
-            {1, 1, 0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 0, 1, 1}, // Tâm đài đá
+            {1, 1, 0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 0, 0, 1, 1},
             {1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1},
             {1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1},
             {1, 0, 1, 1, 0, 1, 1, 0, 0, 0, 1, 1, 0, 1, 1, 0, 1},
@@ -265,7 +269,6 @@ namespace GameServer
 
         private void InitializeMap()
         {
-            Random rand = new Random();
             bombs.Clear();
             BombUps.Clear();
 
@@ -273,24 +276,21 @@ namespace GameServer
             {
                 for (int row = 0; row < Constants.MAP_HEIGHT; row++)
                 {
-                    // Lật ngược hàng vì C# đọc từ trên xuống, còn Unity vẽ Y từ dưới lên
                     int visualRow = (Constants.MAP_HEIGHT - 1) - row;
 
-                    if (customHardBlocks[visualRow, col] == 1)
+                    if (customHardBlocks[visualRow, col] == TileHardBlock)
                     {
-                        mapData[col, row] = 1;
+                        mapData[col, row] = TileHardBlock;
                     }
                     else
                     {
-                        // Nếu là đất trống, né 4 góc spawn ra
                         if (IsSpawnSafeZone(col, row))
                         {
-                            mapData[col, row] = 0;
+                            mapData[col, row] = TileEmpty;
                         }
                         else
                         {
-                            // Đặt gạch mềm (2) ngẫu nhiên
-                            mapData[col, row] = (rand.Next(100) < 65) ? 2 : 0;
+                            mapData[col, row] = (Random.Shared.Next(100) < SoftBlockSpawnPercent) ? TileSoftBlock : TileEmpty;
                         }
                     }
                 }
@@ -299,13 +299,9 @@ namespace GameServer
 
         private static bool IsSpawnSafeZone(int col, int row)
         {
-            // Bottom-Left
             if ((col == 1 && row == 1) || (col == 2 && row == 1) || (col == 1 && row == 2)) return true;
-            // Bottom-Right
             if ((col == 15 && row == 1) || (col == 14 && row == 1) || (col == 15 && row == 2)) return true;
-            // Top-Left
             if ((col == 1 && row == 13) || (col == 2 && row == 13) || (col == 1 && row == 12)) return true;
-            // Top-Right
             if ((col == 15 && row == 13) || (col == 14 && row == 13) || (col == 15 && row == 12)) return true;
             return false;
         }

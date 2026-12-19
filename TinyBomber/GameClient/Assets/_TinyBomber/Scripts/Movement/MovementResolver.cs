@@ -66,7 +66,6 @@ public sealed class MovementResolver
             Reset();
             approachDirection = direction;
         }
-        // A snap during an approach cancels it until input changes or normal movement resumes.
         if (distanceSpent > 0 && !start.Equals(expectedPosition)) interrupted = true;
         if (interrupted || distanceSpent >= MaxOffset || bombBlocksStep(start, target)) return start;
 
@@ -85,7 +84,6 @@ public sealed class MovementResolver
         float goal = limit;
         if (!CanEnter(goal)) return start;
 
-        // For a terrain-only straight probe, moving toward the lane center only removes side-tile overlap.
         float blocked = lateral;
         for (int i = 0; i < 16; i++)
         {
@@ -95,7 +93,6 @@ public sealed class MovementResolver
             else blocked = middle;
         }
 
-        // Stay slightly inside the valid lane when the remaining budget allows it.
         goal = MoveWithin(goal, limit, TerrainClearance);
         Vector2 aligned = WithLateral(goal);
         Vector2 next = WithLateral(MoveWithin(lateral, goal, Math.Abs(forwardStep) * AssistStepFraction));
@@ -134,7 +131,6 @@ public sealed class MovementResolver
         float next = (float)(start + Math.Sign(delta) * limit);
         if (Math.Abs((double)next - start) <= limit) return next;
 
-        // Round back toward start if the nearest float exceeds the distance limit.
         int bits = BitConverter.SingleToInt32Bits(next);
         bool towardZero = (next > start) == (next > 0f);
         return BitConverter.Int32BitsToSingle(bits + (towardZero ? -1 : 1));

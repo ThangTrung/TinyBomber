@@ -292,7 +292,7 @@ public sealed class RoomWorkerTests
 
         CreateRoom();
         var room = slot.Room!;
-        slot.player = new Player(slot.id, "first", 0, 0);
+        slot.player = new Player(slot.id, 0, 0);
         if (corruptOwnership) old.Membership = new RoomMembership(worker, room.Id + 1);
         bool notificationAttempted = false;
         bool detachedBeforeNotification = false;

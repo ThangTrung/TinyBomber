@@ -541,9 +541,6 @@ internal sealed partial class SimulatedClient : IAsyncDisposable
                         }
                     }
                     break;
-                case ServerPackets.playerPosition:
-                    // Legacy movement is ignored in a v4 session.
-                    break;
                 case ServerPackets.playerEliminated:
                 case ServerPackets.playerDisconnected:
                     if (IsCurrentRound(packet))

@@ -12,7 +12,6 @@ namespace GameServer
         private const double MaximumMovementCredit = 0.72 + MovementCreditMargin;
 
         public int id;
-        public string username;
         public float x;
         public float y;
         public int hp = 1;
@@ -37,10 +36,9 @@ namespace GameServer
         private double movementCredit = InitialMovementCredit;
         private long lastMovementRefillAt;
 
-        internal Player(int _id, string _username, int spawnIndex, long spawnedAt)
+        internal Player(int _id, int spawnIndex, long spawnedAt)
         {
             id = _id;
-            username = _username;
 
             x = SpawnPoints[spawnIndex].x;
             y = SpawnPoints[spawnIndex].y;

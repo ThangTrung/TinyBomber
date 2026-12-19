@@ -6,7 +6,7 @@ namespace GameShared
     {
         public static (int col, int row) WorldToGrid(float x, float y)
         {
-            return ((int)Math.Floor(x) + 9, (int)Math.Floor(y) + 8);
+            return ((int)Math.Floor(x) + Constants.GRID_ORIGIN_X, (int)Math.Floor(y) + Constants.GRID_ORIGIN_Y);
         }
 
         public static bool CanStandAt(int[,] map, float x, float y)
@@ -25,7 +25,6 @@ namespace GameShared
         public static bool CanSweep(int[,] map, float startX, float startY, float targetX, float targetY)
         {
             const float r = BombCollision.PlayerRadius;
-            // Use the same float footprint edges as CanStandAt at both ends.
             var start = (Left: startX - r, Bottom: startY - r, Right: startX + r, Top: startY + r);
             var target = (Left: targetX - r, Bottom: targetY - r, Right: targetX + r, Top: targetY + r);
             float minX = Math.Min(start.Left, target.Left);
@@ -33,9 +32,7 @@ namespace GameShared
             float maxX = Math.Max(start.Right, target.Right);
             float maxY = Math.Max(start.Top, target.Top);
 
-            // Positive comparisons also reject NaN and infinities before conversion to grid indices.
-            if (!(minX >= -9 && minY >= -8 &&
-                  maxX < map.GetLength(0) - 9d && maxY < map.GetLength(1) - 8d))
+            if (!IsWithinMapBounds(map, minX, minY, maxX, maxY))
                 return false;
 
             var (left, bottom) = WorldToGrid(minX, minY);
@@ -43,7 +40,7 @@ namespace GameShared
             for (int col = left; col <= right; col++)
             for (int row = bottom; row <= top; row++)
             {
-                if (map[col, row] != 0 && OverlapsTile(col - 9d, row - 8d))
+                if (map[col, row] != 0 && OverlapsTile(col - (double)Constants.GRID_ORIGIN_X, row - (double)Constants.GRID_ORIGIN_Y))
                     return false;
             }
 
@@ -54,8 +51,6 @@ namespace GameShared
                 double enter = 0d, exit = 1d;
                 bool enterIncluded = true, exitIncluded = true;
 
-                // A tile occupies [x, x + 1) by [y, y + 1), as in WorldToGrid.
-                // Each edge narrows the interval during which the footprint overlaps the tile.
                 return Clip(start.Right - x, target.Right - x, inclusive: true)
                     && Clip(x + 1d - start.Left, x + 1d - target.Left, inclusive: false)
                     && Clip(start.Top - y, target.Top - y, inclusive: true)
@@ -82,6 +77,14 @@ namespace GameShared
                     return enter < exit || (enter == exit && enterIncluded && exitIncluded);
                 }
             }
+        }
+
+        private static bool IsWithinMapBounds(int[,] map, float minX, float minY, float maxX, float maxY)
+        {
+            return minX >= -Constants.GRID_ORIGIN_X
+                && minY >= -Constants.GRID_ORIGIN_Y
+                && maxX < map.GetLength(0) - (double)Constants.GRID_ORIGIN_X
+                && maxY < map.GetLength(1) - (double)Constants.GRID_ORIGIN_Y;
         }
     }
 }

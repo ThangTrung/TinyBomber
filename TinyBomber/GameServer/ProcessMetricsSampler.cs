@@ -30,7 +30,6 @@ internal sealed class ProcessMetricsSampler : IDisposable
     internal ProcessMetricsSample? Latest => Volatile.Read(ref latest);
     internal Task Completion => worker ?? Task.CompletedTask;
 
-    // Start/Dispose are called by the server lifecycle owner.
     internal void Start() => worker ??= Task.Run(RunAsync);
 
     private async Task RunAsync()
@@ -53,7 +52,6 @@ internal sealed class ProcessMetricsSampler : IDisposable
         }
     }
 
-    // Only the worker calls Capture in production. Tests can sample without starting a worker.
     internal ProcessMetricsSample Capture()
     {
         long started = Stopwatch.GetTimestamp();
@@ -84,8 +82,6 @@ internal sealed class ProcessMetricsSampler : IDisposable
         return sample;
     }
 
-    // Percentage of the logical CPU capacity visible to the runtime. Linux affinity,
-    // container quotas and VPS CPU allocation can change that denominator and available capacity.
     internal static double? CalculateCpuPercent(TimeSpan cpu, TimeSpan elapsed, int processors) =>
         cpu < TimeSpan.Zero || elapsed <= TimeSpan.Zero || processors <= 0
             ? null : 100 * cpu.TotalSeconds / elapsed.TotalSeconds / processors;

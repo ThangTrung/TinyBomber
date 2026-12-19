@@ -1,7 +1,7 @@
 ﻿using UnityEngine;
 using GameShared;
 
-public class ClientHandle : MonoBehaviour
+public static class ClientHandle
 {
     public static void RoundBegin(Packet packet)
     {
@@ -54,42 +54,6 @@ public class ClientHandle : MonoBehaviour
 
         Debug.Log($"Sinh nhân vật ID: {_id} tại ({_x}, {_y})");
         GameManager.instance.SpawnPlayer(_id, new Vector2(_x, _y));
-    }
-
-    public static void PlayerPosition(Packet _packet)
-    {
-        int roomId = _packet.ReadInt();
-        int roundId = _packet.ReadInt();
-        if (!AcceptsPlayerPosition(roomId, roundId)) return;
-        ApplyPlayerPosition(_packet.ReadInt(), _packet.ReadFloat(), _packet.ReadFloat());
-    }
-
-    internal static void ApplyPlayerPosition(int roomId, int roundId, int id, float x, float y)
-    {
-        if (AcceptsPlayerPosition(roomId, roundId)) ApplyPlayerPosition(id, x, y);
-    }
-
-    private static bool AcceptsPlayerPosition(int roomId, int roundId) =>
-        roomId > 0 && roomId == GameManager.instance.RoomId && roundId > 0 &&
-        roundId == GameManager.instance.ActiveRoundId && GameManager.instance.IsPlaying;
-
-    private static void ApplyPlayerPosition(int _id, float _x, float _y)
-    {
-        if (GameManager.players.ContainsKey(_id))
-        {
-            if (_id == Client.instance.myId)
-            {
-                GameManager.players[_id].transform.position = new Vector2(_x, _y);
-            }
-            else
-            {
-                RemotePlayerController remoteControl = GameManager.players[_id].GetComponent<RemotePlayerController>();
-                if (remoteControl != null)
-                {
-                    remoteControl.UpdatePosition(new Vector2(_x, _y));
-                }
-            }
-        }
     }
 
     public static void PlayerDisconnected(Packet packet)

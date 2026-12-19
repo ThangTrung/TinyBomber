@@ -8,6 +8,7 @@ internal static class TickPacer
 {
     internal static readonly long Period = Stopwatch.Frequency / Constants.TICKS_PER_SEC;
     private const double SpinMarginMs = 1.5;
+    private const uint TimerResolutionMs = 1;
 
     [DllImport("winmm.dll")]
     private static extern uint timeBeginPeriod(uint uPeriod);
@@ -20,13 +21,12 @@ internal static class TickPacer
         if (!OperatingSystem.IsWindows()) return NoOpDisposable.Instance;
         try
         {
-            if (timeBeginPeriod(1) == 0) return new WindowsTimerPeriodScope();
+            if (timeBeginPeriod(TimerResolutionMs) == 0) return new WindowsTimerPeriodScope();
         }
-        catch (Exception) { /* Fall back to OS default timer resolution. */ }
+        catch (Exception) { }
         return NoOpDisposable.Instance;
     }
 
-    // Sleep most of the remaining interval and spin only the final ~1.5 ms tail to avoid 15.625 ms Windows overshoot.
     internal static ActionBatchMetrics WaitUntil(long deadline, ActionBatchMetrics batch)
     {
         long start = Stopwatch.GetTimestamp();
@@ -59,7 +59,7 @@ internal static class TickPacer
         public void Dispose()
         {
             if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-            try { timeEndPeriod(1); } catch (Exception) { }
+            try { timeEndPeriod(TimerResolutionMs); } catch (Exception) { }
         }
     }
 

@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using UnityEngine;
 
-// One instance per local round. Unity's network callbacks apply movement on the main thread.
 public sealed class MovementOrdering
 {
     private readonly Dictionary<int, (long Sequence, Vector2 Target, bool Reliable)> peers =
@@ -41,7 +40,6 @@ public sealed class MovementOrdering
         var pending = pendingUdp.Value;
         if (!pending.Scope.Equals(scope) || now - pending.SentAt < recoveryDelay) return false;
 
-        // One attempt, including when the TCP queue is already unavailable.
         pendingUdp = null;
         nextTcpAttemptAt = now + recoveryDelay;
         return sendTcp(pending.Sequence, pending.Position);
@@ -88,7 +86,6 @@ public sealed class MovementOrdering
             recoveringFromCorrection = true;
         else
         {
-            // Keep newer local prediction. Once caught up, repair a snap with the final accept.
             if (!recoveringFromCorrection || state.Processed != lastSent) return false;
             recoveringFromCorrection = false;
         }
