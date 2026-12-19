@@ -18,8 +18,8 @@ namespace GameServer
         private static volatile Client[] slotTable = Array.Empty<Client>();
 
         private const int UdpSocketBufferSize = 4 * 1024 * 1024;
-        private const int UdpSendQueueCapacity = 65_536;
-        private const int UdpSendWorkerCount = 4;
+        private const int UdpSendWorkerCount = 8; // Power of 2 for bitmask sharding
+        private const int UdpSendShardCapacity = 8_192;
         private static readonly long ConnectionScanInterval = Stopwatch.Frequency / 4; // 4 Hz (250 ms)
         private readonly record struct UdpSendItem(byte[] Data, IPEndPoint EndPoint, SocketAddress? Address);
 
@@ -30,13 +30,14 @@ namespace GameServer
 
         private static TcpListener tcpListener = null!;
         private static UdpClient udpSocket = null!;
-        private static Channel<UdpSendItem>? udpSendChannel;
+        private static Channel<UdpSendItem>[]? udpSendChannels;
         private static Thread[]? udpSendThreads;
         private static CancellationTokenSource? udpCts;
         private static Task? udpReceiveTask;
         private static IDisposable? timerPeriodScope;
         private static Thread updateThread = null!;
         private static volatile bool isRunning = false;
+        internal static bool IsRunning => isRunning;
         private static volatile bool stopping;
         internal static (bool Current, bool Stopping) WriteContext(int id, Client.TCP connection)
         {
@@ -125,17 +126,19 @@ namespace GameServer
 
         private static void StartUdpSender(UdpClient sender)
         {
-            var channel = Channel.CreateBounded<UdpSendItem>(new BoundedChannelOptions(UdpSendQueueCapacity)
+            var channels = new Channel<UdpSendItem>[UdpSendWorkerCount];
+            var threads = new Thread[UdpSendWorkerCount];
+            var counters = Network;
+            var options = new BoundedChannelOptions(UdpSendShardCapacity)
             {
-                SingleReader = false,
+                SingleReader = true,
                 SingleWriter = false,
                 FullMode = BoundedChannelFullMode.Wait
-            });
-            udpSendChannel = channel;
-            var counters = Network;
-            var threads = new Thread[UdpSendWorkerCount];
-            for (int i = 0; i < threads.Length; i++)
+            };
+            for (int i = 0; i < UdpSendWorkerCount; i++)
             {
+                var channel = Channel.CreateBounded<UdpSendItem>(options);
+                channels[i] = channel;
                 var thread = new Thread(() => RunUdpSendLoop(sender, channel, counters))
                 {
                     Name = $"UdpSender-{i}",
@@ -144,6 +147,7 @@ namespace GameServer
                 thread.Start();
                 threads[i] = thread;
             }
+            udpSendChannels = channels;
             udpSendThreads = threads;
         }
 
@@ -321,10 +325,12 @@ namespace GameServer
 
             byte[] data = _packet.ToArray();
             var item = new UdpSendItem(data, _clientEndPoint, _socketAddress);
-            var channel = udpSendChannel;
-            if (channel != null && isRunning && !stopping)
+            var channels = udpSendChannels;
+            if (channels != null && isRunning && !stopping)
             {
-                if (!channel.Writer.TryWrite(item)) counters.RecordUdpSendError();
+                // Shard by recipient port so each client receives UDP datagrams in strict FIFO order without cross-core cursor contention.
+                int shard = _clientEndPoint.Port & (UdpSendWorkerCount - 1);
+                if (!channels[shard].Writer.TryWrite(item)) counters.RecordUdpSendError();
                 return;
             }
 
@@ -533,7 +539,10 @@ namespace GameServer
                 throw new TimeoutException("Session coordinator did not finish room cleanup.");
             foreach (var worker in Rooms.Workers) worker.Stop();
             isRunning = false;
-            udpSendChannel?.Writer.TryComplete();
+            if (udpSendChannels != null)
+            {
+                foreach (var channel in udpSendChannels) channel.Writer.TryComplete();
+            }
             udpCts?.Cancel();
             udpSocket?.Close();
             if (udpSendThreads != null)
@@ -541,7 +550,7 @@ namespace GameServer
                 foreach (var thread in udpSendThreads) thread.Join(TimeSpan.FromSeconds(2));
             }
             try { udpReceiveTask?.Wait(TimeSpan.FromSeconds(2)); } catch (Exception) { }
-            udpSendChannel = null;
+            udpSendChannels = null;
             udpSendThreads = null;
             udpReceiveTask = null;
             udpCts?.Dispose();

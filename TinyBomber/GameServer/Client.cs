@@ -191,7 +191,10 @@ namespace GameServer
                     Server.QueueDisconnect(id, this, "tcp-send-limit");
                     return false;
                 }
-                _ = WritePending();
+                if (Server.IsRunning)
+                    ThreadPool.UnsafeQueueUserWorkItem(static state => _ = ((TCP)state!).WritePending(), this, preferLocal: false);
+                else
+                    _ = WritePending();
                 return true;
             }
 
