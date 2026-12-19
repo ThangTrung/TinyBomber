@@ -193,6 +193,7 @@ public class Client : MonoBehaviour
         private byte[] receiveBuffer;
         private TcpFrameReader frameReader;
         private volatile bool closed;
+        internal const int MaxPendingWrites = 512;
         private readonly Queue<byte[]> pendingWrites = new Queue<byte[]>();
         private bool writing;
         private bool sendFailed;
@@ -262,7 +263,7 @@ public class Client : MonoBehaviour
             {
                 lock (pendingWrites)
                 {
-                    if (closed || sendFailed || socket == null) return false;
+                    if (closed || sendFailed || socket == null || pendingWrites.Count >= MaxPendingWrites) return false;
 
                     pendingWrites.Enqueue(packet.ToArray());
                     if (writing) return true;
@@ -323,29 +324,55 @@ public class Client : MonoBehaviour
 
         private void HandleFrame(byte[] _data)
         {
-            ThreadManager.ExecuteOnMainThread(() =>
+            if (closed) return;
+            Packet decrypted;
+            try
             {
-                if (closed || instance == null || instance.tcp != this) return;
+                decrypted = new Packet(_data);
                 try
                 {
-                    HandlePacket(_data);
+                    decrypted.DecryptPayload();
                 }
-                catch (Exception ex)
+                catch
                 {
+                    decrypted.Dispose();
+                    throw;
+                }
+            }
+            catch (Exception ex)
+            {
+                ThreadManager.ExecuteOnMainThread(() =>
+                {
+                    if (closed || instance == null || instance.tcp != this) return;
                     Debug.LogException(ex);
-                    if (!closed && instance != null && instance.tcp == this)
-                        instance.Disconnect("Không xử lý được dữ liệu TCP từ máy chủ.");
+                    instance.Disconnect("Không xử lý được dữ liệu TCP từ máy chủ.");
+                });
+                return;
+            }
+
+            ThreadManager.ExecuteOnMainThread(() =>
+            {
+                using (decrypted)
+                {
+                    if (closed || instance == null || instance.tcp != this) return;
+                    try
+                    {
+                        HandlePacket(decrypted);
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogException(ex);
+                        if (!closed && instance != null && instance.tcp == this)
+                            instance.Disconnect("Không xử lý được dữ liệu TCP từ máy chủ.");
+                    }
                 }
             });
         }
 
-        private void HandlePacket(byte[] _data)
+        private void HandlePacket(Packet _packet)
         {
-            using (Packet _packet = new Packet(_data))
-            {
-                _packet.DecryptPayload();
-                _packet.ReadInt();
-                int _packetId = _packet.ReadInt(false);
+            _packet.ReadInt();
+            int _packetId = _packet.ReadInt(false);
 
                 if (_packetId == (int)ServerPackets.serverHello)
                 {
@@ -469,7 +496,6 @@ public class Client : MonoBehaviour
                 {
                     throw new System.IO.InvalidDataException($"Không nhận diện được TCP packet ID {_packetId}.");
                 }
-            }
         }
 
         private void ReceiveCallback(IAsyncResult _result)
@@ -633,10 +659,7 @@ public class Client : MonoBehaviour
 
             ArmReceive();
             if (data.Length < 4) return;
-            ThreadManager.ExecuteOnMainThread(() =>
-            {
-                if (IsCurrent() && !socketUnavailable) HandleData(data);
-            });
+            HandleData(data);
         }
 
         private void ArmReceive()
@@ -696,9 +719,39 @@ public class Client : MonoBehaviour
 
         private void HandleData(byte[] data)
         {
+            if (closed || socketUnavailable) return;
+            Packet packet;
             try
             {
-                using Packet packet = ProtocolV4.OpenServerDatagram(data);
+                packet = ProtocolV4.OpenServerDatagram(data);
+            }
+            catch (InvalidDataException)
+            {
+                // Drop this datagram on the I/O thread without waking the Unity main thread.
+                return;
+            }
+            catch (Exception ex)
+            {
+                ThreadManager.ExecuteOnMainThread(() =>
+                {
+                    if (IsCurrent() && !socketUnavailable) Debug.LogException(ex);
+                });
+                return;
+            }
+
+            ThreadManager.ExecuteOnMainThread(() =>
+            {
+                using (packet)
+                {
+                    if (IsCurrent() && !socketUnavailable) HandlePacket(packet);
+                }
+            });
+        }
+
+        private void HandlePacket(Packet packet)
+        {
+            try
+            {
                 if (packet.UnreadLength() < sizeof(int)) return;
                 byte[] token = connection.SessionToken;
                 switch ((ServerPackets)packet.ReadInt(false))
@@ -713,8 +766,13 @@ public class Client : MonoBehaviour
                     case ServerPackets.udpPlayerPositionV4 when connection.UsesMovementOrdering:
                         var ordered = ProtocolV4.ReadUdpPlayerPosition(packet);
                         if (instance.IsConnecting || !ordered.Token.AsSpan().SequenceEqual(token)) return;
-                        GameManager.instance.ApplyOrderedPeerPosition(ordered.RoomId, ordered.RoundId,
-                            ordered.PlayerId, ordered.AcceptedMoveSeq, new Vector2(ordered.X, ordered.Y), reliable: false);
+                        if (ordered.PlayerId == instance.myId)
+                            GameManager.instance.QueueOwnerMovementState(ordered.RoomId, ordered.RoundId,
+                                ordered.PlayerId, ordered.AcceptedMoveSeq, ordered.AcceptedMoveSeq,
+                                new Vector2(ordered.X, ordered.Y));
+                        else
+                            GameManager.instance.ApplyOrderedPeerPosition(ordered.RoomId, ordered.RoundId,
+                                ordered.PlayerId, ordered.AcceptedMoveSeq, new Vector2(ordered.X, ordered.Y), reliable: false);
                         break;
                     case ServerPackets.udpHealthEcho:
                         var echo = ProtocolV3.ReadUdpHealthEcho(packet);

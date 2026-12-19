@@ -54,14 +54,14 @@ public sealed class MovementOrderingTests
     [InlineData(12L)]
     public void LateAndDuplicateMovesDoNotMoveOrSpendCredit(long staleSequence)
     {
-        Move(12, 0.16f, ms: 100, viaUdp: true);
+        Move(12, 0.16f, ms: 60, viaUdp: true);
         Assert.Equal((0.16f, 0f), Position);
-        Move(staleSequence, 0.08f, ms: 100);
+        Move(staleSequence, 0.08f, ms: 60);
         Assert.Equal((12L, 12L), Watermarks);
         Assert.Equal((0.16f, 0f), Position);
 
         // Needs all of the remaining credit at the same timestamp.
-        Move(13, 0.32f, ms: 100);
+        Move(13, 0.32f, ms: 60);
         Assert.Equal((13L, 13L), Watermarks);
         Assert.Equal((0.32f, 0f), Position);
     }
@@ -284,10 +284,10 @@ public sealed class MovementOrderingTests
     }
 
     [Theory]
-    [InlineData(40, true)]
     [InlineData(80, true)]
-    [InlineData(100, false)]
+    [InlineData(180, true)]
     [InlineData(200, false)]
+    [InlineData(300, false)]
     public void SequenceGapsDoNotChangeSpeedCreditCap(int ms, bool accepted)
     {
         Move(1, 0.08f);
@@ -316,7 +316,10 @@ public sealed class MovementOrderingTests
         var ownerStream = ownerSocket.GetStream();
         var peerStream = peerSocket.GetStream();
         using var udpSender = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var udpOwner = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
         using var udpPeer = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var ownerEndpoint = (IPEndPoint)udpOwner.Client.LocalEndPoint!;
+        mover.udp.endPoint = ownerEndpoint;
 
         var tcpDispatch = typeof(Client.TCP).GetMethod("HandleFrame", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var udpDispatch = typeof(Server).GetMethod("HandleUdpDatagram", BindingFlags.Static | BindingFlags.NonPublic)!;
@@ -350,7 +353,7 @@ public sealed class MovementOrderingTests
             Assert.Equal((0L, 0L), Watermarks);
             mover.tcp.SessionToken = ownerToken;
             using (var legacy = ProtocolV2.CreateUdpPlayerMovement(mover.id, ownerToken, room.Id, room.RoundId, 0.06f, 0f))
-                udpDispatch.Invoke(null, new object[] { legacy.ToArray(), endpoint, udpSender });
+                udpDispatch.Invoke(null, new object[] { legacy.ToArray(), ownerEndpoint, udpSender });
             using (var legacy = new Packet((int)ClientPackets.playerMovement))
             {
                 legacy.Write(room.Id);
@@ -370,6 +373,7 @@ public sealed class MovementOrderingTests
             peer.udp.endPoint = (IPEndPoint)udpPeer.Client.LocalEndPoint!;
             SendUdp(11, 0.06f);
             TestHost.Pump();
+            room.UpdateRound(0);
             using (var broadcast = ProtocolV4.OpenServerDatagram((await udpPeer.ReceiveAsync(cancellation)).Buffer))
             {
                 var position = ProtocolV4.ReadUdpPlayerPosition(broadcast);
@@ -377,8 +381,13 @@ public sealed class MovementOrderingTests
                 Assert.Equal((room.Id, room.RoundId, mover.id, 11L, 0.06f, 0f),
                     (position.RoomId, position.RoundId, position.PlayerId, position.AcceptedMoveSeq, position.X, position.Y));
             }
-            using (Packet ack = await ReadFrameAsync(ownerStream, cancellation))
-                Assert.Equal((room.Id, room.RoundId, mover.id, 11L, 0.06f, 0f), ProtocolV4.ReadTcpPlayerPosition(ack));
+            using (var ack = ProtocolV4.OpenServerDatagram((await udpOwner.ReceiveAsync(cancellation)).Buffer))
+            {
+                var position = ProtocolV4.ReadUdpPlayerPosition(ack);
+                Assert.Equal(ownerToken, position.Token);
+                Assert.Equal((room.Id, room.RoundId, mover.id, 11L, 0.06f, 0f),
+                    (position.RoomId, position.RoundId, position.PlayerId, position.AcceptedMoveSeq, position.X, position.Y));
+            }
 
             peer.udp.endPoint = null; // Exercise the TCP fallback for delivery to the peer.
             SendTcp(12, 0.12f);
@@ -387,6 +396,7 @@ public sealed class MovementOrderingTests
             SendTcp(11, float.NaN);
             Assert.Equal(4, TestHost.Waiting);
             TestHost.Pump();
+            room.UpdateRound(0);
             Assert.Equal((12L, 12L), Watermarks);
             ServerSend.MatchState(room); // FIFO marker detects any extra legacy or v4 movement frames.
             using (Packet broadcast = await ReadFrameAsync(peerStream, cancellation))
@@ -396,7 +406,7 @@ public sealed class MovementOrderingTests
             await ReadMatchStateAsync(ownerStream);
             await ReadMatchStateAsync(peerStream);
 
-            SendUdp(13, 0.60f); // Above the C2 cap.
+            SendUdp(13, 0.90f); // Above the 0.72 credit cap.
             SendTcp(14, float.PositiveInfinity);
             TestHost.Pump();
             Assert.Equal((14L, 12L), Watermarks);
@@ -432,7 +442,7 @@ public sealed class MovementOrderingTests
         {
             using var packet = ProtocolV4.CreateUdpPlayerMovement(mover.id, ownerToken, room.Id, room.RoundId,
                 sequence, x, 0f);
-            udpDispatch.Invoke(null, new object[] { packet.ToArray(), endpoint, udpSender });
+            udpDispatch.Invoke(null, new object[] { packet.ToArray(), ownerEndpoint, udpSender });
         }
 
         void SendMalformed(int packetId, bool udp)
@@ -449,7 +459,7 @@ public sealed class MovementOrderingTests
             if (udp)
             {
                 packet.InsertInt(mover.id);
-                udpDispatch.Invoke(null, new object[] { packet.ToArray(), endpoint, udpSender });
+                udpDispatch.Invoke(null, new object[] { packet.ToArray(), ownerEndpoint, udpSender });
                 return;
             }
             var error = Assert.Throws<TargetInvocationException>(() =>
@@ -483,10 +493,10 @@ public sealed class MovementOrderingTests
             using (Packet hello = await ReadFrameAsync(stream, cancellation))
                 Assert.Equal((ProtocolV5.Version, mover.id), ProtocolV2.ReadServerHello(hello));
 
-            Move(11, 0.08f, ms: 0, viaUdp: true);
+            Move(11, 0.08f, ms: 0);
             Move(12, 0.16f, ms: 1);
             Assert.Equal((12L, 11L), Watermarks);
-            Move(13, 0.24f, ms: 40, viaUdp: true);
+            Move(13, 0.24f, ms: 40);
             Move(12, 0.16f, ms: 40);
             Move(13, 0.24f, ms: 40);
             // Sequence 14 was lost before the server. No frame for it may appear before the FIFO markers.
@@ -575,6 +585,7 @@ public sealed class MovementOrderingTests
 
             Assert.Equal((11L, 11L), Watermarks);
             Assert.Equal((0.08f, 0f), Position);
+            room.UpdateRound(0);
             using (Packet ack = await ReadFrameAsync(ownerStream, token))
                 Assert.Equal((room.Id, room.RoundId, mover.id, 11L, 0.08f, 0f), ProtocolV4.ReadTcpPlayerPosition(ack));
             // Simulate loss at the receiving peer by discarding the only UDP snapshot.
@@ -632,7 +643,7 @@ public sealed class MovementOrderingTests
         }
         bool speed = rejection == "speed";
         (Player.x, Player.y) = (-0.32f, 0.5f);
-        float target = speed ? -0.66f : -0.24f;
+        float target = speed ? -1.06f : -0.24f;
         Assert.Equal(speed, room.CanMove(Player, target, 0.5f));
         Move(11, target, 0.5f, ms: 250);
         Assert.Equal((11L, 0L), Watermarks);
@@ -640,9 +651,9 @@ public sealed class MovementOrderingTests
 
         Move(11, -0.40f, 0.5f, ms: 250, viaUdp: true);
         Assert.Equal((11L, 0L), Watermarks);
-        Move(12, -0.64f, 0.5f, ms: 250);
+        Move(12, speed ? -1.04f : -0.64f, 0.5f, ms: 250);
         Assert.Equal((12L, 12L), Watermarks);
-        Assert.Equal((-0.64f, 0.5f), Position);
+        Assert.Equal((speed ? -1.04f : -0.64f, 0.5f), Position);
     }
 
     [Fact]
@@ -701,6 +712,76 @@ public sealed class MovementOrderingTests
             TimeSpan.FromMilliseconds(200)));
         if (impaired) Assert.True(late > 0 && duplicates > 0);
         output.WriteLine($"offered={count} loss={(impaired ? losses.Count : 0)} delayed={(impaired ? count-losses.Count : 0)} duplicate={duplicates} reordered={late} virtual_tail_to_refresh_ms={finalAccept+200-tailTime}");
+    }
+
+    [Fact]
+    [Trait("Category", "SocketIntegration")]
+    public async Task CoalescingBroadcastSendsLatestPeerPositionOncePerTickAndFlushesBeforeBomb()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        CancellationToken token = timeout.Token;
+        using var udpSender = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var udpOwner = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var udpPeer = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var udpField = typeof(Server).GetField("udpSocket", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousUdp = udpField.GetValue(null);
+        udpField.SetValue(null, udpSender);
+        try
+        {
+            var ownerEndpoint = (IPEndPoint)udpOwner.Client.LocalEndPoint!;
+            mover.udp.endPoint = ownerEndpoint;
+            peer.udp.endPoint = (IPEndPoint)udpPeer.Client.LocalEndPoint!;
+
+            // Two moves in the same tick: owner gets UDP ACKs, peer gets no broadcast until UpdateRound.
+            ServerHandle.UdpMovement(mover, mover.tcp, mover.udp, ownerEndpoint, mover.tcp.SessionToken!,
+                room.Id, room.RoundId, 0.04f, 0f, moveSeq: 1, now: 0);
+            ServerHandle.UdpMovement(mover, mover.tcp, mover.udp, ownerEndpoint, mover.tcp.SessionToken!,
+                room.Id, room.RoundId, 0.08f, 0f, moveSeq: 2, now: Stopwatch.Frequency * 20 / 1000);
+
+            using (var quiet = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                quiet.CancelAfter(TimeSpan.FromMilliseconds(50));
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                    await udpPeer.ReceiveAsync(quiet.Token));
+            }
+
+            // End-of-tick UpdateRound flushes exactly 1 coalesced peer broadcast with sequence 2.
+            room.UpdateRound(Stopwatch.Frequency * 33 / 1000);
+            using (var broadcast = ProtocolV4.OpenServerDatagram((await udpPeer.ReceiveAsync(token)).Buffer))
+            {
+                var pos = ProtocolV4.ReadUdpPlayerPosition(broadcast);
+                Assert.Equal((room.Id, room.RoundId, mover.id, 2L, 0.08f, 0f),
+                    (pos.RoomId, pos.RoundId, pos.PlayerId, pos.AcceptedMoveSeq, pos.X, pos.Y));
+            }
+            using (var quiet = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                quiet.CancelAfter(TimeSpan.FromMilliseconds(50));
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                    await udpPeer.ReceiveAsync(quiet.Token));
+            }
+
+            // Owner received UDP ACKs for both moves (1 and 2).
+            for (long seq = 1; seq <= 2; seq++)
+            {
+                using var ack = ProtocolV4.OpenServerDatagram((await udpOwner.ReceiveAsync(token)).Buffer);
+                var pos = ProtocolV4.ReadUdpPlayerPosition(ack);
+                Assert.Equal((mover.id, seq), (pos.PlayerId, pos.AcceptedMoveSeq));
+            }
+
+            // Moving then placing a bomb flushes dirty position immediately without waiting for UpdateRound.
+            ServerHandle.UdpMovement(mover, mover.tcp, mover.udp, ownerEndpoint, mover.tcp.SessionToken!,
+                room.Id, room.RoundId, 0.12f, 0f, moveSeq: 3, now: Stopwatch.Frequency * 50 / 1000);
+            room.PlaceBomb(mover, room.Id, room.RoundId, placedAt: Stopwatch.Frequency * 50 / 1000);
+            using (var bombFlush = ProtocolV4.OpenServerDatagram((await udpPeer.ReceiveAsync(token)).Buffer))
+            {
+                var pos = ProtocolV4.ReadUdpPlayerPosition(bombFlush);
+                Assert.Equal((mover.id, 3L, 0.12f, 0f), (pos.PlayerId, pos.AcceptedMoveSeq, pos.X, pos.Y));
+            }
+        }
+        finally
+        {
+            udpField.SetValue(null, previousUdp);
+        }
     }
 
     private static void Seal(Packet packet)

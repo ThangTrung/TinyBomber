@@ -70,19 +70,34 @@ internal sealed class MovementTrace
     {
         lock (sync) return new { OwnerAck = ackLatency.Report(), PeerApply = peerLatency.Report() };
     }
+    internal void MergeLatenciesInto(LatencyHistogram ownerAck, LatencyHistogram peerApply)
+    {
+        lock (sync)
+        {
+            ownerAck.MergeFrom(ackLatency);
+            peerApply.MergeFrom(peerLatency);
+        }
+    }
     internal void Acknowledge(long sequence)
     {
         lock (sync)
         {
-            var sample = ackTimes[(int)(sequence % RecentLimit)];
-            if (sample.Sequence == sequence && sample.SentAt > 0)
+            int index = (int)(sequence % RecentLimit);
+            var sample = ackTimes[index];
+            if (sample.Sequence != sequence) return;
+            ackTimes[index] = default;
+            if (sample.SentAt > 0)
+            {
                 ackLatency.Record(sample.SentAt, System.Diagnostics.Stopwatch.GetTimestamp());
+                measuredOwnerAcks++;
+            }
         }
     }
     private int warmupSent;
     private int warmupObserved;
     private int measuredSent;
     private int measuredObserved;
+    private int measuredOwnerAcks;
     private double measuredLagTotal;
     private double measuredLagMax;
     private float measuredMaxStep;
@@ -159,10 +174,10 @@ internal sealed class MovementTrace
     {
         lock (sync)
             return new MovementCounts(measuredSent, measuredObserved, measuredLagTotal, measuredLagMax,
-                measuredMaxStep, firstMeasuredMatch, warmupSent, warmupObserved);
+                measuredMaxStep, firstMeasuredMatch, warmupSent, warmupObserved, measuredOwnerAcks);
     }
 }
 
 internal sealed record MovementCounts(
     int Sent, int Observed, double LagTotalMs, double LagMaxMs, float MaxStep, MovementEvidence? FirstMatch,
-    int WarmupSent, int WarmupObserved);
+    int WarmupSent, int WarmupObserved, int OwnerAcks = 0);

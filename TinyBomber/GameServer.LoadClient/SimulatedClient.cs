@@ -47,6 +47,8 @@ internal sealed partial class SimulatedClient : IAsyncDisposable
     private TaskCompletionSource<bool>? udpHealthResponse;
     private long udpSendErrors;
     private long udpReceiveErrors;
+    private long udpPositionDatagramsReceived;
+    private long udpOutOfOrderDatagrams;
     private bool connected;
     private bool ready;
     private bool alive;
@@ -88,6 +90,12 @@ internal sealed partial class SimulatedClient : IAsyncDisposable
             return new UdpHealthStats(udpHealth.ProbesSent, udpHealth.EchoesAccepted, udpHealth.ProbesExpired,
                 udpHealth.Degradations, udpHealth.Recoveries, udpSendErrors, udpReceiveErrors,
                 udpHealth.IsDegraded, udpHealth.SocketUnavailable);
+    }
+
+    internal (long Received, long OutOfOrder) ReadUdpOrderingStats()
+    {
+        lock (stateLock)
+            return (udpPositionDatagramsReceived, udpOutOfOrderDatagrams);
     }
 
     internal bool HasRoster(IEnumerable<int> ids)
@@ -635,8 +643,14 @@ internal sealed partial class SimulatedClient : IAsyncDisposable
                 {
                     if (!connected || !ready || sessionToken is not byte[] token ||
                         !ordered.Token.AsSpan().SequenceEqual(token)) return;
-                    ApplyOrderedPeerPosition(ordered.RoomId, ordered.RoundId, ordered.PlayerId, ordered.AcceptedMoveSeq,
-                        new Position(ordered.X, ordered.Y));
+                    if (IsPlayingRound(ordered.RoomId, ordered.RoundId))
+                        udpPositionDatagramsReceived++;
+                    if (ordered.PlayerId == id)
+                        ApplyOwnerMovementState(ordered.RoomId, ordered.RoundId, id, ordered.AcceptedMoveSeq,
+                            new Position(ordered.X, ordered.Y), isCorrection: false, viaUdp: true);
+                    else
+                        ApplyOrderedPeerPosition(ordered.RoomId, ordered.RoundId, ordered.PlayerId, ordered.AcceptedMoveSeq,
+                            new Position(ordered.X, ordered.Y), viaUdp: true);
                 }
                 break;
             case ServerPackets.udpHealthEcho:
@@ -725,12 +739,20 @@ internal sealed partial class SimulatedClient : IAsyncDisposable
     }
 
     private void ApplyOwnerMovementState(int room, int round, int player, long sequence, Position position,
-        bool isCorrection)
+        bool isCorrection, bool viaUdp = false)
     {
         // A TCP reply may arrive before the async send has recorded lastSentMoveSeq.
-        if (!IsPlayingRound(room, round) || player != id || !alive || !spawns.ContainsKey(id) ||
-            sequence <= lastOwnerProcessedMoveSeq) return;
+        if (!IsPlayingRound(room, round) || player != id || !alive || !spawns.ContainsKey(id)) return;
         if (!position.IsFinite) throw new InvalidDataException("Tọa độ server không hữu hạn.");
+        if (sequence <= lastOwnerProcessedMoveSeq)
+        {
+            if (viaUdp && sequence < lastOwnerProcessedMoveSeq)
+            {
+                udpOutOfOrderDatagrams++;
+                if (!isCorrection) Trace.Acknowledge(sequence);
+            }
+            return;
+        }
 
         lastOwnerProcessedMoveSeq = sequence;
         if (!isCorrection) Trace.Acknowledge(sequence);
@@ -739,12 +761,17 @@ internal sealed partial class SimulatedClient : IAsyncDisposable
         if (isCorrection) corrected = true;
     }
 
-    private void ApplyOrderedPeerPosition(int room, int round, int player, long sequence, Position position)
+    private void ApplyOrderedPeerPosition(int room, int round, int player, long sequence, Position position,
+        bool viaUdp = false)
     {
         // The workload starts only once round data and spawns have arrived.
         if (!IsPlayingRound(room, round) || player == id || !spawns.ContainsKey(player)) return;
         if (!position.IsFinite) throw new InvalidDataException("Tọa độ server không hữu hạn.");
-        if (peerMovementSequences.TryGetValue(player, out long previous) && sequence <= previous) return;
+        if (peerMovementSequences.TryGetValue(player, out long previous) && sequence <= previous)
+        {
+            if (viaUdp && sequence < previous) udpOutOfOrderDatagrams++;
+            return;
+        }
         peerMovementSequences[player] = sequence;
         if (player == watchedPlayer) watchedTrace?.Observe(id, position);
     }

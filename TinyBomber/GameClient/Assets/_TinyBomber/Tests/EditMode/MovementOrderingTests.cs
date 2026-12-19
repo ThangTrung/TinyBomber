@@ -525,6 +525,61 @@ public sealed class MovementOrderingUnityTests
         Assert.IsFalse(state.HasItem(4, 5));
     }
 
+    [Test]
+    public void UdpOwnerAckDecryptsAndRecoversPositionAfterCorrection()
+    {
+        var local = NewObject();
+        players.Add(1, local);
+        Invoke("ApplyMatchState", 1, MatchPhase.Playing, 2, 0);
+        var ordering = (MovementOrdering)gameType.GetField("movementOrdering", Instance).GetValue(game);
+        for (int i = 0; i < 13; i++) MovementOrderingTests.Submit(ordering, _ => true);
+
+        byte[] token = ProtocolV2.NewSessionToken();
+        var connection = InstallConnection();
+        connection.GetType().GetProperty("SessionToken", Instance).SetValue(connection, token);
+        var udpType = clientType.GetNestedType("UDP");
+        var udp = Activator.CreateInstance(udpType, new object[] { System.Net.IPAddress.Loopback, connection });
+        clientType.GetField("udp").SetValue(clientInstance.GetValue(null), udp);
+
+        var predicted = new Vector3(0.24f, 0, 0);
+        var corrected = new Vector3(0.08f, 0, 0);
+        local.transform.position = predicted;
+
+        using var correction = ProtocolV4.CreateTcpPlayerCorrection(7, 1, 1, 12, 11, 0.08f, 0);
+        Receive(connection, correction);
+        DrainNetwork();
+        Invoke("LateUpdate");
+        Assert.That(local.transform.position, Is.EqualTo(corrected));
+
+        // Malformed datagram is dropped off-main-thread without affecting state.
+        udpType.GetMethod("HandleData", Instance).Invoke(udp, new object[] { new byte[] { 1, 2, 3, 4, 5 } });
+        DrainNetwork();
+
+        // Valid UDP Owner ACK for seq 13 restores predicted position.
+        using var udpAck = ProtocolV4.CreateUdpPlayerPosition(token, 7, 1, 1, 13, 0.24f, 0);
+        udpType.GetMethod("HandleData", Instance).Invoke(udp, new object[] { udpAck.ToArray() });
+        DrainNetwork();
+        Invoke("LateUpdate");
+        Assert.That(local.transform.position, Is.EqualTo(predicted));
+    }
+
+    [Test]
+    public void TcpTrySendDataEnforcesPendingWriteCap()
+    {
+        var connection = InstallConnection();
+        var tcpType = connection.GetType();
+        using var dummySocket = new System.Net.Sockets.TcpClient();
+        tcpType.GetField("socket").SetValue(connection, dummySocket);
+        tcpType.GetField("writing", Instance).SetValue(connection, true);
+        int limit = (int)tcpType.GetField("MaxPendingWrites", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public).GetValue(null);
+        var trySend = tcpType.GetMethod("TrySendData", Instance);
+        using var frame = new Packet(new byte[] { 1, 2, 3, 4 });
+
+        for (int i = 0; i < limit; i++)
+            Assert.That(trySend.Invoke(connection, new object[] { frame }), Is.EqualTo(true));
+        Assert.That(trySend.Invoke(connection, new object[] { frame }), Is.EqualTo(false));
+    }
+
     private object InstallConnection()
     {
         var type = clientType.GetNestedType("TCP");

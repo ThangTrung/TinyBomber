@@ -147,6 +147,40 @@ public sealed class LoadClientMovementOrderingTests
     }
 
     [Fact]
+    public async Task UdpOwnerAckUpdatesWatermarkTracksOutOfOrderAndAggregatesHistogram()
+    {
+        await using var client = ReadyClient();
+        object trace = ClientType.GetProperty("Trace", Members)!.GetValue(client)!;
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        Call(trace, "Prepare", Position(0), Position(0.08f), true, 1L, t0);
+        Call(trace, "Prepare", Position(0.08f), Position(0.16f), true, 2L, t0);
+
+        // Deliver seq 2 first, then out-of-order seq 1 via UDP.
+        using var ack2 = ProtocolV4.CreateUdpPlayerPosition(token, 7, 1, 1, 2, 0.16f, 0f);
+        using var ack1 = ProtocolV4.CreateUdpPlayerPosition(token, 7, 1, 1, 1, 0.08f, 0f);
+        Call(client, "HandleUdpPacket", ack2.ToArray());
+        Call(client, "HandleUdpPacket", ack1.ToArray());
+        Call(client, "HandleUdpPacket", ack2.ToArray()); // Duplicate is not out-of-order.
+
+        Assert.Equal(2L, Read<long>(client, "lastOwnerProcessedMoveSeq"));
+        Assert.False(Read<bool>(client, "corrected"));
+        object counts = Call(trace, "Read")!;
+        Assert.Equal(2, counts.GetType().GetProperty("OwnerAcks")!.GetValue(counts));
+        var stats = ((long Received, long OutOfOrder))Call(client, "ReadUdpOrderingStats")!;
+        Assert.Equal((3L, 1L), stats);
+
+        var histType = LoadClient.GetType("GameServer.LoadClient.LatencyHistogram", true)!;
+        object aggAck = Activator.CreateInstance(histType, nonPublic: true)!;
+        object aggPeer = Activator.CreateInstance(histType, nonPublic: true)!;
+        Call(trace, "MergeLatenciesInto", aggAck, aggPeer);
+        object summary = Call(aggAck, "Summary")!;
+        Assert.Equal(2, summary.GetType().GetProperty("Samples")!.GetValue(summary));
+        Assert.NotNull(summary.GetType().GetProperty("P50Ms")!.GetValue(summary));
+        Assert.NotNull(summary.GetType().GetProperty("P95Ms")!.GetValue(summary));
+        Assert.NotNull(summary.GetType().GetProperty("P99Ms")!.GetValue(summary));
+    }
+
+    [Fact]
     public async Task FinalTcpRefreshCountsOnlyWhenThePeerHadNotAlreadyObservedThePosition()
     {
         await using var client = ReadyClient();

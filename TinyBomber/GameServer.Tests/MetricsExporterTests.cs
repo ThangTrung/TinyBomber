@@ -94,8 +94,12 @@ public sealed class MetricsExporterTests
             var exporter = new MetricsExporter(directory);
             var first = Snapshot(1, 6) with
             {
+                GameplayWorkMs = new MetricSummary(3, 2.0, 5.0, 4.5, 5.0),
+                Transport = new TransportSample(0, 0, 0, 3, 45.0, 22.5, 25.0),
+                RecentRtt = Array.AsReadOnly(new[] { new HeartbeatRtt(10, 10.0), new HeartbeatRtt(20, 22.5), new HeartbeatRtt(30, 25.0) }),
                 Workers = Array.AsReadOnly(new[] { new WorkerMetrics(0, DateTimeOffset.UtcNow, false, 30, 6, 18, 5, 60, 3,
-                    new TickWindow(Array.AsReadOnly(new[] { 32d, 34d }), 0, 0, 0, 0, 0)) })
+                    new TickWindow(Array.AsReadOnly(new[] { 32d, 34d }), 0, 0, 0, 0, 0, Array.AsReadOnly(new[] { 1.5d, 4.5d, 5.0d })),
+                    4.5, 5.0) })
             };
             Assert.True(exporter.TryEnqueue(first));
             Assert.True(exporter.TryEnqueue(first));
@@ -106,14 +110,28 @@ public sealed class MetricsExporterTests
             Assert.Null(stop.Status.CsvError);
             Assert.Equal(0, stop.Status.PendingSnapshots);
             Assert.Equal(2, stop.Status.LastCsvSampleId);
+            Assert.Equal(5.0, stop.Status.GameplayWorkP95Ms);
+            Assert.Equal(5.0, stop.Status.GameplayWorkP99Ms);
+            Assert.Equal(25.0, stop.Status.HeartbeatRttP95Ms);
+            Assert.Equal(25.0, stop.Status.HeartbeatRttP99Ms);
+            string stopText = MetricsExporter.FormatStopResult(stop);
+            Assert.Contains("work_p95_ms=5.00", stopText);
+            Assert.Contains("rtt_p99_ms=25.00", stopText);
             string[] server = File.ReadAllLines(exporter.ServerCsvPath);
             string[] rooms = File.ReadAllLines(exporter.RoomCsvPath);
             string[] workers = File.ReadAllLines(exporter.WorkerCsvPath);
             Assert.Equal(MetricsExporter.WorkerCsvHeader, workers[0]);
             var worker = workers[0].Split(',').Zip(ParseCsv(workers[1])).ToDictionary(p => p.First, p => p.Second);
             Assert.Equal("34", worker["tick_interval_p95_ms"]);
+            Assert.Equal("4.5", worker["gameplay_work_p95_ms"]);
+            Assert.Equal("5", worker["gameplay_work_p99_ms"]);
             Assert.Equal("3", worker["gameplay_rejected_total"]);
             Assert.Equal("5", worker["waiting_actions"]);
+            var serverRow1 = ServerRow(server[1]);
+            Assert.Equal("4.5", serverRow1["gameplay_work_p95_ms"]);
+            Assert.Equal("5", serverRow1["gameplay_work_p99_ms"]);
+            Assert.Equal("22.5", serverRow1["heartbeat_rtt_p95_ms"]);
+            Assert.Equal("25", serverRow1["heartbeat_rtt_p99_ms"]);
             Assert.Equal(3, server.Length);
             Assert.Equal(8, rooms.Length);
             Assert.Equal(MetricsExporter.ServerCsvHeader, server[0]);

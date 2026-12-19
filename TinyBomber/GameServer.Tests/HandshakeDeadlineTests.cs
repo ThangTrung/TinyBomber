@@ -255,7 +255,7 @@ public sealed class HandshakeDeadlineTests
     {
         // The preceding corner fixture ends at this position in the clear spawn lane.
         const float lastX = -7.22f, y = 5.32f;
-        const float rejectedX = -7.625f; // Clear sweep, but the distance exceeds even a full budget.
+        const float rejectedX = -6.40f; // Clear sweep across spawn lane, but distance (0.82) exceeds the 0.72 credit cap.
 
         await mover.SendMovementAsync(room.Id, room.Round, rejectedX, y, mover.SessionToken, mover.Udp, token);
         await AssertCorrectionAsync(mover, room.Id, room.Round, lastX, y, token);
@@ -429,8 +429,12 @@ public sealed class HandshakeDeadlineTests
         Assert.Equal((room, round, mover.SlotId, mover.LastSentMoveSeq, x, y),
             (position.RoomId, position.RoundId, position.PlayerId, position.AcceptedMoveSeq, position.X, position.Y));
         Assert.Equal(0, packet.UnreadLength());
-        using Packet ack = await mover.ReadAsync(ServerPackets.playerPositionV4, token, leaveId: true);
-        Assert.Equal((room, round, mover.SlotId, position.AcceptedMoveSeq, x, y), ProtocolV4.ReadTcpPlayerPosition(ack));
+        using Packet ackPacket = ProtocolV4.OpenServerDatagram((await mover.Udp.ReceiveAsync(token)).Buffer);
+        var ack = ProtocolV4.ReadUdpPlayerPosition(ackPacket);
+        Assert.Equal(mover.SessionToken, ack.Token);
+        Assert.Equal((room, round, mover.SlotId, position.AcceptedMoveSeq, x, y),
+            (ack.RoomId, ack.RoundId, ack.PlayerId, ack.AcceptedMoveSeq, ack.X, ack.Y));
+        Assert.Equal(0, ackPacket.UnreadLength());
         mover.LastAcceptedMoveSeq = position.AcceptedMoveSeq;
     }
 

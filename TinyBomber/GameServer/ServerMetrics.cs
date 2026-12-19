@@ -7,7 +7,8 @@ namespace GameServer;
 internal readonly record struct ActionBatchMetrics(
     double ProcessingMs, double SleepMs, int BatchSize, int Succeeded, int Failed, double RequestedSleepMs = 0, double DeadlineLatenessMs = 0);
 
-internal sealed record MetricSummary(int Samples, double? Average, double? Maximum);
+internal sealed record MetricSummary(int Samples, double? Average, double? Maximum,
+    double? P95 = null, double? P99 = null);
 
 internal sealed record RoomMetrics(
     int Id, MatchPhase Phase, int Members, int ReadyClients,
@@ -47,7 +48,8 @@ internal sealed record RoomMetrics(
 internal sealed record RoomMemberSample(int Slot, RoomMembership? Membership, bool Ready, bool Participant, bool Alive);
 internal readonly record struct HeartbeatRtt(long Timestamp, double Milliseconds);
 internal sealed record WorkerMetrics(int Id, DateTimeOffset? SampleUtc, bool Stale, double? TickRate,
-    int Rooms, int Members, int WaitingActions, int GameplayPeak, long GameplayRejected, TickWindow? Timing);
+    int Rooms, int Members, int WaitingActions, int GameplayPeak, long GameplayRejected, TickWindow? Timing,
+    double? GameplayWorkP95Ms = null, double? GameplayWorkP99Ms = null);
 
 internal sealed record ServerMetricsSnapshot(
     DateTimeOffset TimestampUtc, double WindowSeconds, int ConnectedClients, int ReadyClients,
@@ -105,6 +107,7 @@ internal sealed class ServerMetrics
     private readonly Accumulator intervals = new();
     private readonly Accumulator nonSleep = new();
     private readonly List<double> intervalSamples = new(64);
+    private readonly List<double> workSamples = new(64);
     private double requestedSleep, overshoot, lateness;
     private int workOverruns, intervalOverruns;
     private long windowStart;
@@ -133,9 +136,11 @@ internal sealed class ServerMetrics
             lateness += batch.DeadlineLatenessMs;
             if (intervalMs - batch.SleepMs > 1000d / 30) workOverruns++;
             if (intervalMs > 1000d / 30) intervalOverruns++;
+            double workMs = batch.ProcessingMs + pendingRoomMs;
             actions.Add(batch.ProcessingMs);
             rooms.Add(pendingRoomMs);
-            gameplay.Add(batch.ProcessingMs + pendingRoomMs);
+            gameplay.Add(workMs);
+            if (workSamples.Count < 256) workSamples.Add(workMs);
             sleep.Add(batch.SleepMs);
             intervals.Add(intervalMs);
             nonSleep.Add(intervalMs - batch.SleepMs);
@@ -164,15 +169,23 @@ internal sealed class ServerMetrics
         double captureMs = Stopwatch.GetElapsedTime(captureStarted).TotalMilliseconds;
         MetricSummary tickIntervals = intervals.Take();
         intervalSamples.Sort();
+        workSamples.Sort();
+        var sortedWork = Array.AsReadOnly(workSamples.ToArray());
         int divisor = Math.Max(1, tickIntervals.Samples);
         var timing = new TickWindow(Array.AsReadOnly(intervalSamples.ToArray()), requestedSleep / divisor,
-            overshoot / divisor, lateness / divisor, workOverruns, intervalOverruns);
+            overshoot / divisor, lateness / divisor, workOverruns, intervalOverruns, sortedWork);
         intervalSamples.Clear();
+        workSamples.Clear();
         requestedSleep = overshoot = lateness = 0;
         workOverruns = intervalOverruns = 0;
+        var gameplaySummary = gameplay.Take() with
+        {
+            P95 = TickWindow.Quantile(sortedWork, 0.95),
+            P99 = TickWindow.Quantile(sortedWork, 0.99)
+        };
         var snapshot = new ServerMetricsSnapshot(utc, windowSeconds, connectedClients, readyClients,
             copiedRooms, waitingActions, largestBatch, successful, failed,
-            actions.Take(), rooms.Take(), gameplay.Take(), sleep.Take(), tickIntervals, nonSleep.Take(),
+            actions.Take(), rooms.Take(), gameplaySummary, sleep.Take(), tickIntervals, nonSleep.Take(),
             tickIntervals.Samples == 0 || tickIntervals.Average <= 0
                 ? null : 1000.0 / tickIntervals.Average,
             captureMs, process, process == null ? null :

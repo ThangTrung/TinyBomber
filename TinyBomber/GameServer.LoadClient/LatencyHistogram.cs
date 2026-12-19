@@ -16,20 +16,35 @@ internal sealed class LatencyHistogram
         maximum = Math.Max(ms, maximum);
     }
 
+    internal void MergeFrom(LatencyHistogram other)
+    {
+        for (int i = 0; i < counts.Length; i++) counts[i] += other.counts[i];
+        total += other.total;
+        maximum = Math.Max(maximum, other.maximum);
+    }
+
     internal object Report()
     {
         int n = counts.Sum();
-        int? Percentile(double p)
-        {
-            if (n == 0) return null;
-            int rank = (int)Math.Ceiling(n * p), seen = 0;
-            for (int i = 0; i < counts.Length; i++)
-                if ((seen += counts[i]) >= rank) return i;
-            return null;
-        }
         return new { Samples = n, MeanMs = n == 0 ? (double?)null : total / n, MaxMs = n == 0 ? (double?)null : maximum,
-            P50Ms = Percentile(.5), P95Ms = Percentile(.95), P99Ms = Percentile(.99),
+            P50Ms = Percentile(n, .5), P95Ms = Percentile(n, .95), P99Ms = Percentile(n, .99),
             UpperBoundMs = Enumerable.Range(0, counts.Length).Where(i => counts[i] != 0).ToDictionary(i => i, i => counts[i]) };
+    }
+
+    internal object Summary()
+    {
+        int n = counts.Sum();
+        return new { Samples = n, MeanMs = n == 0 ? (double?)null : total / n, MaxMs = n == 0 ? (double?)null : maximum,
+            P50Ms = Percentile(n, .5), P95Ms = Percentile(n, .95), P99Ms = Percentile(n, .99) };
+    }
+
+    private int? Percentile(int n, double p)
+    {
+        if (n == 0) return null;
+        int rank = (int)Math.Ceiling(n * p), seen = 0;
+        for (int i = 0; i < counts.Length; i++)
+            if ((seen += counts[i]) >= rank) return i;
+        return null;
     }
 }
 

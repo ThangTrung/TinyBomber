@@ -42,10 +42,10 @@ public sealed class MovementSpeedTests
     }
 
     [Theory]
-    [InlineData(40, true)]
     [InlineData(80, true)]
-    [InlineData(100, false)]
+    [InlineData(180, true)]
     [InlineData(200, false)]
+    [InlineData(300, false)]
     public void ContinuousMovementAfterMissingPacketsIsLimitedByCreditCap(int gapMs, bool accepted)
     {
         const float initialX = 0.08f;
@@ -69,8 +69,8 @@ public sealed class MovementSpeedTests
     }
 
     [Theory]
-    [InlineData(0.320005f, true)]
-    [InlineData(0.32002f, false)]
+    [InlineData(0.720005f, true)]
+    [InlineData(0.72002f, false)]
     public void LongIdleRespectsTheEffectiveCreditCap(float targetX, bool accepted)
     {
         Assert.Equal((accepted ? targetX : 0f, 0f), Move(targetX, 0f, 60_000));
@@ -84,7 +84,7 @@ public sealed class MovementSpeedTests
         byte[] token = ProtocolV2.NewSessionToken();
         mover.udp.endPoint = endpoint;
         mover.tcp.SessionToken = token;
-        long appliedAt = At(100);
+        long appliedAt = At(60);
         var observed = new List<float>();
 
         TestHost.Pump();
