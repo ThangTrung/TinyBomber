@@ -65,7 +65,6 @@ namespace GameServer
 
         public void EnqueueAction(Action action) => TryEnqueueControl(action);
 
-        // Unbounded enqueue reserved for server-initiated teardown/cleanup so disconnects never leak slots under load.
         internal void EnqueueSystemAction(Action action)
         {
             if (action == null) return;
@@ -112,7 +111,6 @@ namespace GameServer
                 actionQueue.Clear();
                 if (gameplayCount > 0)
                 {
-                    // Decrement once per batch after execution to eliminate per-action locking while preserving in-flight backpressure.
                     lock (queueLock) gameplayOutstanding -= gameplayCount;
                 }
             }

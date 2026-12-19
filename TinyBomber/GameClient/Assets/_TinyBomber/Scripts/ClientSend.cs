@@ -1,7 +1,7 @@
 ﻿using UnityEngine;
 using GameShared;
 
-public class ClientSend : MonoBehaviour
+public static class ClientSend
 {
     private static void SendTCPData(Packet _packet)
     {

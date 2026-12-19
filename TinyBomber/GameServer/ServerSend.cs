@@ -102,7 +102,10 @@ namespace GameServer
         internal static void SpawnPlayer(GameLogic room, Client recipient, Player player)
         {
             using var packet = new Packet((int)ServerPackets.spawnPlayer);
-            WritePosition(packet, room, player);
+            WriteRound(packet, room);
+            packet.Write(player.id);
+            packet.Write(player.x);
+            packet.Write(player.y);
             SendTCPData(recipient.tcp, packet);
         }
 
@@ -232,7 +235,6 @@ namespace GameServer
             {
                 foreach (var slot in room.Members)
                 {
-                    // TCP-only recipients already received this sequence on the reliable path.
                     if (slot.id == player.id || slot.player == null ||
                         !slot.IsReady || slot.tcp.SessionToken == null || slot.udp.endPoint == null)
                         continue;
@@ -255,14 +257,6 @@ namespace GameServer
             using var packet = ProtocolV4.CreateTcpPlayerCorrection(room.Id, room.RoundId, player.id,
                 player.LastProcessedMoveSeq, player.LastAcceptedMoveSeq, player.x, player.y);
             recipient.tcp.SendData(packet);
-        }
-
-        private static void WritePosition(Packet packet, GameLogic room, Player player)
-        {
-            WriteRound(packet, room);
-            packet.Write(player.id);
-            packet.Write(player.x);
-            packet.Write(player.y);
         }
 
         private static void WriteRound(Packet packet, GameLogic room)

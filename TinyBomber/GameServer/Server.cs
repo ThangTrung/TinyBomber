@@ -13,14 +13,15 @@ namespace GameServer
     class Server
     {
         public static int MaxConnections { get; private set; }
-        public static int Port { get; private set; }
         internal static volatile Dictionary<int, Client> clients = new();
         private static volatile Client[] slotTable = Array.Empty<Client>();
 
         private const int UdpSocketBufferSize = 4 * 1024 * 1024;
-        private const int UdpSendWorkerCount = 8; // Power of 2 for bitmask sharding
+        private const int UdpSendWorkerCount = 8;
+        private const int UdpSendWorkerMask = UdpSendWorkerCount - 1;
         private const int UdpSendShardCapacity = 8_192;
-        private static readonly long ConnectionScanInterval = Stopwatch.Frequency / 4; // 4 Hz (250 ms)
+        private const int ConnectionScanHz = 4;
+        private static readonly long ConnectionScanInterval = Stopwatch.Frequency / ConnectionScanHz;
         private readonly record struct UdpSendItem(byte[] Data, IPEndPoint EndPoint, SocketAddress? Address);
 
         private static readonly int finalPositionIdleMs =
@@ -54,7 +55,6 @@ namespace GameServer
         private static volatile MetricsExporter? exporter;
         internal static bool BenchmarkMetricsEnabled => exporter != null;
         internal static ServerMetricsSnapshot? LatestMetrics => latest;
-        // One collector for the server process, including late socket completions.
         internal static NetworkMetrics Network { get; } = new();
 
         public static void Start(int maxConnections, int port, int workers, bool monitoring, bool metricsCsv) =>
@@ -74,7 +74,6 @@ namespace GameServer
             collectMetrics = monitoring || metricsCsv;
             sampleId = 0;
             Rooms = new RoomCoordinator(workers, finalPositionIdleMs);
-            // Publish the fully populated slot table in one step; late callbacks may still hold the old table.
             var slots = new Client[maxConnections + 1];
             var map = new Dictionary<int, Client>(maxConnections);
             for (int id = 1; id <= maxConnections; id++)
@@ -88,8 +87,8 @@ namespace GameServer
 
             tcpListener = new TcpListener(address, tcpPort);
             tcpListener.Start();
-            Port = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
-            Console.WriteLine($"[THANH CONG] May chu da mo tren cong {Port}.");
+            int boundTcpPort = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
+            Console.WriteLine($"[THANH CONG] May chu da mo tren cong {boundTcpPort}.");
 
             try
             {
@@ -121,7 +120,7 @@ namespace GameServer
             var receiver = udpSocket;
             var receiveToken = udpCts.Token;
             udpReceiveTask = Task.Run(() => RunUdpReceiveLoopAsync(receiver, receiveToken));
-            return (Port, boundUdpPort);
+            return (boundTcpPort, boundUdpPort);
         }
 
         private static void StartUdpSender(UdpClient sender)
@@ -167,7 +166,6 @@ namespace GameServer
             }
             catch (Exception) when (stopping || !isRunning || !ReferenceEquals(sender, udpSocket))
             {
-                // Expected when channel completes or socket closes during shutdown.
             }
         }
 
@@ -214,12 +212,6 @@ namespace GameServer
                 catch (ObjectDisposedException) when (!isRunning || stopping || !ReferenceEquals(receiver, udpSocket))
                 {
                     break;
-                }
-                catch (SocketException ex)
-                {
-                    if (!isRunning || stopping || !ReferenceEquals(receiver, udpSocket)) break;
-                    if (ShouldLog(ref lastUdpReceiveWarning))
-                        Console.Error.WriteLine($"[UDP Receive Warning] {ex.Message}");
                 }
                 catch (Exception ex)
                 {
@@ -328,13 +320,11 @@ namespace GameServer
             var channels = udpSendChannels;
             if (channels != null && isRunning && !stopping)
             {
-                // Shard by recipient port so each client receives UDP datagrams in strict FIFO order without cross-core cursor contention.
-                int shard = _clientEndPoint.Port & (UdpSendWorkerCount - 1);
+                int shard = _clientEndPoint.Port & UdpSendWorkerMask;
                 if (!channels[shard].Writer.TryWrite(item)) counters.RecordUdpSendError();
                 return;
             }
 
-            // Direct send fallback for unit tests that inject udpSocket without starting Server.Start.
             Socket? socket;
             try { socket = sender.Client; }
             catch (ObjectDisposedException)
@@ -348,12 +338,6 @@ namespace GameServer
 
         private static void StartUpdateLoop(bool metricsCsv)
         {
-            if (isRunning)
-            {
-                Console.WriteLine("[WARNING] Update loop da chay roi!");
-                return;
-            }
-
             foreach (var worker in Rooms.Workers) worker.Start();
             if (collectMetrics)
             {
@@ -400,7 +384,6 @@ namespace GameServer
 
                 var batch = Rooms.Control.DrainActions();
                 if (shutdownRequested && clients.Values.All(s => s.tcp.socket == null)) return;
-                // Workers keep ticking independently. Publish available samples even if an owner stalls.
                 var age = Stopwatch.GetElapsedTime(requestedAt, now);
                 if (awaitingSnapshots && (Rooms.Workers.All(w => w.PublishedWindow == window) ||
                     age >= TimeSpan.FromMilliseconds(200)))
@@ -453,7 +436,6 @@ namespace GameServer
             else connection.SendHeartbeatIfDue(now);
         }
 
-        // Runs on the update thread. Ignore a timeout for a TCP wrapper that has already been removed.
         internal static void ExpireHandshake(int id, Client.TCP connection, long now)
         {
             Client slot = clients[id];
@@ -577,7 +559,7 @@ namespace GameServer
                 var result = exporter.StopAsync().GetAwaiter().GetResult();
                 exporter = null;
                 try { Console.Error.WriteLine(MetricsExporter.FormatStopResult(result)); }
-                catch (Exception) { /* The shutdown result remains available to the host/debugger. */ }
+                catch (Exception) { }
             }
             Console.WriteLine("[INFO] May chu da tat.");
         }
@@ -620,7 +602,7 @@ namespace GameServer
             int slotId = 0;
             lock (slotLock)
             {
-                for (int i = 1; !stopping && _result.AsyncState == tcpListener && i <= MaxConnections; i++)
+                for (int i = 1; !stopping && i <= MaxConnections; i++)
                 {
                     if (clients[i].tcp.socket == null)
                     {

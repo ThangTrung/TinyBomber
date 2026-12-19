@@ -4,7 +4,6 @@ namespace GameServer;
 
 internal enum RoomOperation { Create, Join, Leave }
 
-// Directory, reservations and PendingOwner are accessed on the coordinator thread.
 internal sealed class RoomCoordinator
 {
     private readonly Dictionary<int, GameplayWorker> owners = new();
@@ -116,13 +115,16 @@ internal sealed class RoomCoordinator
 
     private void EnterRoom(Client slot, Client.TCP connection, GameplayWorker owner, int roomId, bool create)
     {
-        var room = owner.Find(roomId);
+        GameLogic? room;
         if (create)
         {
             room = new GameLogic(roomId, finalPositionIdleMs);
             owner.Add(room);
         }
-        // The last member may have left after the directory lookup.
+        else
+        {
+            room = owner.Find(roomId);
+        }
         if (room == null) ServerSend.RoomFailure(slot, RoomError.RoomNotFound);
         else if (!room.TryAddMember(slot)) ServerSend.RoomFailure(slot, RoomError.RoomFull);
         else
@@ -170,8 +172,6 @@ internal sealed class RoomCoordinator
                 });
                 return;
             }
-            // The acknowledgement depends only on completed ownership changes.
-
             Control.EnqueueSystemAction(() =>
             {
                 if (empty) Forget(room!.Id);

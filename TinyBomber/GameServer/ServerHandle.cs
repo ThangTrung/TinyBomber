@@ -96,7 +96,6 @@ namespace GameServer
             Player player = slot.player!;
             if (!player.TryMarkMovementProcessed(moveSeq))
             {
-                // A TCP tail-retry for a move already accepted via UDP still needs a reliable owner ACK.
                 if (!viaUdp && moveSeq == player.LastAcceptedMoveSeq && moveSeq > player.LastReliableAckSeq)
                 {
                     ServerSend.AcknowledgeMovement(room, slot, player, viaUdp: false);

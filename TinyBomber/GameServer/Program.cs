@@ -7,8 +7,6 @@ namespace GameServer
     class Program
     {
         private const int DefaultMaxConnections = 8;
-        // 2,048 live slots budget roughly 40 MiB for 4 KiB read buffers and 16 KiB TCP frames.
-        // Socket buffers, pending writes, and other allocations are additional.
         private const int MaxConnectionSlots = 2048;
 
         internal static bool TryParseMaxConnections(string[] args, out int maxConnections) =>

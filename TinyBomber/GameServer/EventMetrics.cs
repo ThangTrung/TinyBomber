@@ -2,7 +2,6 @@ using System.Collections.ObjectModel;
 
 namespace GameServer;
 
-// Totals are process-scoped. TCP frame counts use complete frames, UDP counts use datagrams.
 internal enum ServerEvent
 {
     TcpFrameReceived, TcpFrameWritten, UdpDatagramReceived, UdpDatagramSent, TcpMalformed, UdpMalformed,
@@ -20,13 +19,8 @@ internal static class EventMetrics
         new ReadOnlyDictionary<string, long>(Names.ToDictionary(name => name.ToString(), name => Interlocked.Read(ref totals[(int)name])));
 }
 
-// Queue counts are current gauges. Peak is the maximum enqueue depth of a currently attached wrapper.
-// RTT samples include server FIFO and application processing. Retried challenges are excluded.
 internal sealed record TransportSample(int Pending, int HighWater, int InFlight, long HeartbeatSamples, double HeartbeatTotalMs,
-    double? HeartbeatP95Ms = null, double? HeartbeatP99Ms = null)
-{
-    public double? HeartbeatMeanMs => HeartbeatSamples == 0 ? null : HeartbeatTotalMs / HeartbeatSamples;
-}
+    double? HeartbeatP95Ms = null, double? HeartbeatP99Ms = null);
 
 internal sealed record TickWindow(IReadOnlyList<double> IntervalsMs, double RequestedSleepAvgMs,
     double SleepOvershootAvgMs, double DeadlineLatenessAvgMs, int WorkOverruns, int IntervalOverruns,

@@ -1,14 +1,8 @@
 using System;
-using System.Buffers.Binary;
 using System.IO;
 
 namespace GameShared
 {
-    /// <summary>
-    /// V4 movement wire contract. Writers seal complete frames. Readers start at the packet ID
-    /// after authentication. Bootstrap readers remain in ProtocolV2 and callers compare Version
-    /// before dispatch. Registration, heartbeat and UDP health retain their existing codecs.
-    /// </summary>
     public static class ProtocolV4
     {
         public const int Version = 4;
@@ -22,10 +16,6 @@ namespace GameShared
         public static Packet CreateClientHello(int slotId, string username) =>
             ProtocolV2.CreateClientHello(slotId, username, Version);
 
-        /// <summary>
-        /// Both transports share one sequence per player/round. Use 0 before the first send.
-        /// False means the stream is exhausted. A new room/round/session scope starts at 1.
-        /// </summary>
         public static bool TryGetNextMovementSequence(long lastSequence, out long nextSequence)
         {
             if (lastSequence < 0) throw new ArgumentOutOfRangeException(nameof(lastSequence));
@@ -44,27 +34,24 @@ namespace GameShared
             RequirePositive(moveSeq, nameof(moveSeq));
             var packet = new Packet((int)ClientPackets.playerMovementV4);
             WriteMovement(packet, roomId, roundId, moveSeq, x, y);
-            return Seal(packet);
+            return ProtocolV2.Seal(packet);
         }
 
         public static Packet CreateUdpPlayerMovement(int slotId, byte[] token, int roomId, int roundId,
             long moveSeq, float x, float y)
         {
             RequirePositive(moveSeq, nameof(moveSeq));
-            var packet = CreateTokenPacket((int)ClientPackets.udpPlayerMovementV4, token);
+            var packet = ProtocolV2.CreateTokenPacket((int)ClientPackets.udpPlayerMovementV4, token);
             WriteMovement(packet, roomId, roundId, moveSeq, x, y);
-            return Seal(packet, slotId);
+            return ProtocolV2.Seal(packet, slotId);
         }
 
-        // Runtime checks scope before advancing lastProcessedMoveSeq. Stale/duplicate moves have
-        // no gameplay effects. A new in-scope move advances it even if collision or speed rejects.
         public static (int RoomId, int RoundId, long MoveSeq, float X, float Y) ReadTcpPlayerMovement(Packet packet)
         {
             ReadHeader(packet, (int)ClientPackets.playerMovementV4, MovementBytes);
             return ReadMovement(packet);
         }
 
-        // The client UDP wrapper has the same wire size as v2 movement. Use ProtocolV2.OpenClientDatagram.
         public static (byte[] Token, int RoomId, int RoundId, long MoveSeq, float X, float Y)
             ReadUdpPlayerMovement(Packet packet)
         {
@@ -80,19 +67,18 @@ namespace GameShared
             RequirePositive(acceptedMoveSeq, nameof(acceptedMoveSeq));
             var packet = new Packet((int)ServerPackets.playerPositionV4);
             WritePosition(packet, roomId, roundId, playerId, acceptedMoveSeq, x, y);
-            return Seal(packet);
+            return ProtocolV2.Seal(packet);
         }
 
         public static Packet CreateUdpPlayerPosition(byte[] token, int roomId, int roundId, int playerId,
             long acceptedMoveSeq, float x, float y)
         {
             RequirePositive(acceptedMoveSeq, nameof(acceptedMoveSeq));
-            var packet = CreateTokenPacket((int)ServerPackets.udpPlayerPositionV4, token);
+            var packet = ProtocolV2.CreateTokenPacket((int)ServerPackets.udpPlayerPositionV4, token);
             WritePosition(packet, roomId, roundId, playerId, acceptedMoveSeq, x, y);
-            return Seal(packet);
+            return ProtocolV2.Seal(packet);
         }
 
-        // Peers compare acceptedMoveSeq within the sender's current room/round, across both transports.
         public static (int RoomId, int RoundId, int PlayerId, long AcceptedMoveSeq, float X, float Y)
             ReadTcpPlayerPosition(Packet packet)
         {
@@ -109,10 +95,6 @@ namespace GameShared
             return (token, roomId, roundId, playerId, acceptedMoveSeq, x, y);
         }
 
-        /// <summary>
-        /// An owner-only TCP snap after rejecting processedMoveSeq. The position belongs to
-        /// lastAcceptedMoveSeq, or to spawn when lastAcceptedMoveSeq is 0.
-        /// </summary>
         public static Packet CreateTcpPlayerCorrection(int roomId, int roundId, int playerId,
             long processedMoveSeq, long lastAcceptedMoveSeq, float x, float y)
         {
@@ -124,11 +106,11 @@ namespace GameShared
             packet.Write(roomId);
             packet.Write(roundId);
             packet.Write(playerId);
-            WriteSequence(packet, processedMoveSeq);
-            WriteSequence(packet, lastAcceptedMoveSeq);
+            packet.Write(processedMoveSeq);
+            packet.Write(lastAcceptedMoveSeq);
             packet.Write(x);
             packet.Write(y);
-            return Seal(packet);
+            return ProtocolV2.Seal(packet);
         }
 
         public static (int RoomId, int RoundId, int PlayerId, long ProcessedMoveSeq, long LastAcceptedMoveSeq,
@@ -139,7 +121,7 @@ namespace GameShared
             int roundId = packet.ReadInt();
             int playerId = packet.ReadInt();
             long processedMoveSeq = ReadPositiveSequence(packet);
-            long lastAcceptedMoveSeq = ReadSequence(packet);
+            long lastAcceptedMoveSeq = packet.ReadLong();
             if (lastAcceptedMoveSeq < 0 || lastAcceptedMoveSeq >= processedMoveSeq)
                 throw new InvalidDataException("Invalid last accepted movement sequence in correction.");
 
@@ -147,45 +129,12 @@ namespace GameShared
                 packet.ReadFloat(), packet.ReadFloat());
         }
 
-        /// <summary>Opens v4 peer position and existing probe/health server datagram envelopes.</summary>
         public static Packet OpenServerDatagram(byte[] datagram)
         {
             if (datagram.Length != ServerUdpPositionWireBytes)
                 return ProtocolV3.OpenServerDatagram(datagram);
 
-            if (BinaryPrimitives.ReadInt32LittleEndian(datagram) != datagram.Length - sizeof(int))
-                throw new InvalidDataException("UDP frame length does not match the datagram.");
-
-            var packet = new Packet(datagram);
-            try
-            {
-                packet.DecryptPayload();
-                packet.ReadInt();
-                return packet;
-            }
-            catch (Exception ex)
-            {
-                packet.Dispose();
-                throw new InvalidDataException("Invalid encrypted UDP frame.", ex);
-            }
-        }
-
-        private static Packet CreateTokenPacket(int packetId, byte[] token)
-        {
-            if (token == null || token.Length != ProtocolV2.SessionTokenBytes)
-                throw new ArgumentException("Expected exactly 16 session token bytes.", nameof(token));
-
-            var packet = new Packet(packetId);
-            packet.Write(token);
-            return packet;
-        }
-
-        private static Packet Seal(Packet packet, int? slotId = null)
-        {
-            packet.WriteLength();
-            packet.EncryptPayload();
-            if (slotId.HasValue) packet.InsertInt(slotId.Value);
-            return packet;
+            return ProtocolV2.OpenFrame(datagram);
         }
 
         private static void ReadHeader(Packet packet, int packetId, int fieldBytes)
@@ -198,7 +147,7 @@ namespace GameShared
         {
             packet.Write(roomId);
             packet.Write(roundId);
-            WriteSequence(packet, moveSeq);
+            packet.Write(moveSeq);
             packet.Write(x);
             packet.Write(y);
         }
@@ -212,7 +161,7 @@ namespace GameShared
             packet.Write(roomId);
             packet.Write(roundId);
             packet.Write(playerId);
-            WriteSequence(packet, acceptedMoveSeq);
+            packet.Write(acceptedMoveSeq);
             packet.Write(x);
             packet.Write(y);
         }
@@ -227,19 +176,9 @@ namespace GameShared
             if (sequence <= 0) throw new ArgumentOutOfRangeException(paramName);
         }
 
-        private static void WriteSequence(Packet packet, long sequence)
-        {
-            var bytes = new byte[sizeof(long)];
-            BinaryPrimitives.WriteInt64LittleEndian(bytes, sequence);
-            packet.Write(bytes);
-        }
-
-        private static long ReadSequence(Packet packet) =>
-            BinaryPrimitives.ReadInt64LittleEndian(packet.ReadBytes(sizeof(long)));
-
         private static long ReadPositiveSequence(Packet packet)
         {
-            long sequence = ReadSequence(packet);
+            long sequence = packet.ReadLong();
             if (sequence <= 0) throw new InvalidDataException("Movement sequence must be positive.");
             return sequence;
         }

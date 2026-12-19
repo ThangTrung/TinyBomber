@@ -2,7 +2,6 @@ using System.Diagnostics;
 
 namespace GameServer;
 
-// Application socket byte totals. Completed sends describe successful local I/O completion.
 internal sealed record NetworkTotals(
     long TcpReceivedBytes, long TcpCompletedWriteBytes, long TcpSendErrors,
     long UdpReceivedBytes, long UdpCompletedSendBytes, long UdpSendErrors);
@@ -31,14 +30,11 @@ internal sealed class NetworkMetrics
     internal void RecordUdpSend(int bytes) => Interlocked.Add(ref udpCompletedSendBytes, bytes);
     internal void RecordUdpSendError() => Interlocked.Increment(ref udpSendErrors);
 
-    // These independent reads may straddle concurrent completions. Reading totals does
-    // not consume counters or advance the rate-sampling baseline.
     internal NetworkTotals ReadTotals() => new(
         Interlocked.Read(ref tcpReceivedBytes), Interlocked.Read(ref tcpCompletedWriteBytes),
         Interlocked.Read(ref tcpSendErrors), Interlocked.Read(ref udpReceivedBytes),
         Interlocked.Read(ref udpCompletedSendBytes), Interlocked.Read(ref udpSendErrors));
 
-    // The update thread is the sole rate-sampling owner.
     internal NetworkMetricsSnapshot Capture(long timestamp)
     {
         NetworkTotals totals = ReadTotals();

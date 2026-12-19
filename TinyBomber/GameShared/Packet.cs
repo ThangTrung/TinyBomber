@@ -10,7 +10,7 @@ namespace GameShared
     public class Packet : IDisposable
     {
         private const int InitialCapacity = 128;
-        private const int AesBlockSize = 16;
+        private const int AesBlockSize = Constants.AES_BLOCK_SIZE;
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
         [ThreadStatic]
@@ -66,7 +66,7 @@ namespace GameShared
             buffer = ArrayPool<byte>.Shared.Rent(cap);
             length = 0;
             readPos = 0;
-            SetBytes(_data!);
+            Write(_data!);
         }
 
         private void EnsureCapacity(int required)
@@ -78,11 +78,6 @@ namespace GameShared
             if (length > 0) Buffer.BlockCopy(buffer, 0, next, 0, length);
             ArrayPool<byte>.Shared.Return(buffer, clearArray: false);
             buffer = next;
-        }
-
-        public void SetBytes(byte[] _data)
-        {
-            Write(_data);
         }
 
         public void WriteLength()
@@ -115,19 +110,6 @@ namespace GameShared
             return length - readPos;
         }
 
-        public void Reset(bool _shouldReset = true)
-        {
-            if (_shouldReset)
-            {
-                length = 0;
-                readPos = 0;
-            }
-            else
-            {
-                readPos -= 4;
-            }
-        }
-
         public void Write(byte _value)
         {
             EnsureCapacity(length + 1);
@@ -143,25 +125,11 @@ namespace GameShared
             length += _value.Length;
         }
 
-        public void Write(short _value)
-        {
-            EnsureCapacity(length + sizeof(short));
-            BinaryPrimitives.WriteInt16LittleEndian(buffer.AsSpan(length, sizeof(short)), _value);
-            length += sizeof(short);
-        }
-
         public void Write(int _value)
         {
             EnsureCapacity(length + sizeof(int));
             BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(length, sizeof(int)), _value);
             length += sizeof(int);
-        }
-
-        public void Write(uint _value)
-        {
-            EnsureCapacity(length + sizeof(uint));
-            BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(length, sizeof(uint)), _value);
-            length += sizeof(uint);
         }
 
         public void Write(long _value)
@@ -198,17 +166,6 @@ namespace GameShared
             length += sizeof(int) + byteCount;
         }
 
-        public byte ReadByte(bool _moveReadPos = true)
-        {
-            if (readPos < length)
-            {
-                byte _value = buffer[readPos];
-                if (_moveReadPos) { readPos += 1; }
-                return _value;
-            }
-            throw new Exception("Could not read value of type 'byte'!");
-        }
-
         public byte[] ReadBytes(int _length, bool _moveReadPos = true)
         {
             if (_length >= 0 && readPos <= length - _length)
@@ -230,6 +187,17 @@ namespace GameShared
                 return _value;
             }
             throw new Exception("Could not read value of type 'int'!");
+        }
+
+        public long ReadLong(bool _moveReadPos = true)
+        {
+            if (readPos <= length - sizeof(long))
+            {
+                long _value = BinaryPrimitives.ReadInt64LittleEndian(buffer.AsSpan(readPos, sizeof(long)));
+                if (_moveReadPos) { readPos += sizeof(long); }
+                return _value;
+            }
+            throw new Exception("Could not read value of type 'long'!");
         }
 
         public float ReadFloat(bool _moveReadPos = true)
@@ -305,15 +273,8 @@ namespace GameShared
                     crypto.Rng.GetBytes(crypto.Iv);
                     Buffer.BlockCopy(crypto.Iv, 0, buffer, sizeof(int), Constants.AES_IV_SIZE);
 
-                    // CBC over cached ECB transform avoids per-packet native key-handle churn.
                     int cipherStart = sizeof(int) + Constants.AES_IV_SIZE;
-                    XorBlock(work, 0, buffer, sizeof(int));
-                    crypto.EcbEncryptor.TransformBlock(work, 0, AesBlockSize, buffer, cipherStart);
-                    for (int offset = AesBlockSize; offset < encryptedLen; offset += AesBlockSize)
-                    {
-                        XorBlock(work, offset, buffer, cipherStart + offset - AesBlockSize);
-                        crypto.EcbEncryptor.TransformBlock(work, offset, AesBlockSize, buffer, cipherStart + offset);
-                    }
+                    EncryptCbcOverCachedEcb(crypto.EcbEncryptor, work, buffer, sizeof(int), cipherStart, encryptedLen);
 
                     int hmacStart = cipherStart + encryptedLen;
                     if (!crypto.Hmac.TryComputeHash(
@@ -379,24 +340,7 @@ namespace GameShared
                 byte[] plain = ArrayPool<byte>.Shared.Rent(encryptedDataLength);
                 try
                 {
-                    if (crypto.EcbDecryptor.CanTransformMultipleBlocks)
-                    {
-                        crypto.EcbDecryptor.TransformBlock(buffer, encryptedDataStart, encryptedDataLength, plain, 0);
-                    }
-                    else
-                    {
-                        for (int offset = 0; offset < encryptedDataLength; offset += AesBlockSize)
-                        {
-                            crypto.EcbDecryptor.TransformBlock(
-                                buffer, encryptedDataStart + offset, AesBlockSize, plain, offset);
-                        }
-                    }
-
-                    XorBlock(plain, 0, buffer, sizeof(int));
-                    for (int offset = AesBlockSize; offset < encryptedDataLength; offset += AesBlockSize)
-                    {
-                        XorBlock(plain, offset, buffer, encryptedDataStart + offset - AesBlockSize);
-                    }
+                    DecryptCbcOverCachedEcb(crypto.EcbDecryptor, buffer, sizeof(int), encryptedDataStart, plain, encryptedDataLength);
 
                     int pad = plain[encryptedDataLength - 1];
                     if (pad < 1 || pad > AesBlockSize || pad > encryptedDataLength)
@@ -430,16 +374,50 @@ namespace GameShared
             }
         }
 
+        private static void EncryptCbcOverCachedEcb(
+            ICryptoTransform ecbEncryptor, byte[] plainWork, byte[] output, int ivOffset, int cipherStart, int encryptedLen)
+        {
+            XorBlock(plainWork, 0, output, ivOffset);
+            ecbEncryptor.TransformBlock(plainWork, 0, AesBlockSize, output, cipherStart);
+            for (int offset = AesBlockSize; offset < encryptedLen; offset += AesBlockSize)
+            {
+                XorBlock(plainWork, offset, output, cipherStart + offset - AesBlockSize);
+                ecbEncryptor.TransformBlock(plainWork, offset, AesBlockSize, output, cipherStart + offset);
+            }
+        }
+
+        private static void DecryptCbcOverCachedEcb(
+            ICryptoTransform ecbDecryptor, byte[] input, int ivOffset, int cipherStart, byte[] plain, int encryptedLen)
+        {
+            if (ecbDecryptor.CanTransformMultipleBlocks)
+            {
+                ecbDecryptor.TransformBlock(input, cipherStart, encryptedLen, plain, 0);
+            }
+            else
+            {
+                for (int offset = 0; offset < encryptedLen; offset += AesBlockSize)
+                {
+                    ecbDecryptor.TransformBlock(input, cipherStart + offset, AesBlockSize, plain, offset);
+                }
+            }
+
+            XorBlock(plain, 0, input, ivOffset);
+            for (int offset = AesBlockSize; offset < encryptedLen; offset += AesBlockSize)
+            {
+                XorBlock(plain, offset, input, cipherStart + offset - AesBlockSize);
+            }
+        }
+
         private static void XorBlock(byte[] dst, int dstOffset, byte[] src, int srcOffset)
         {
             var d = dst.AsSpan(dstOffset, AesBlockSize);
             var s = src.AsSpan(srcOffset, AesBlockSize);
             ulong d0 = BinaryPrimitives.ReadUInt64LittleEndian(d);
-            ulong d1 = BinaryPrimitives.ReadUInt64LittleEndian(d.Slice(8));
+            ulong d1 = BinaryPrimitives.ReadUInt64LittleEndian(d.Slice(sizeof(ulong)));
             ulong s0 = BinaryPrimitives.ReadUInt64LittleEndian(s);
-            ulong s1 = BinaryPrimitives.ReadUInt64LittleEndian(s.Slice(8));
+            ulong s1 = BinaryPrimitives.ReadUInt64LittleEndian(s.Slice(sizeof(ulong)));
             BinaryPrimitives.WriteUInt64LittleEndian(d, d0 ^ s0);
-            BinaryPrimitives.WriteUInt64LittleEndian(d.Slice(8), d1 ^ s1);
+            BinaryPrimitives.WriteUInt64LittleEndian(d.Slice(sizeof(ulong)), d1 ^ s1);
         }
 
         private static bool FixedTimeEquals(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)

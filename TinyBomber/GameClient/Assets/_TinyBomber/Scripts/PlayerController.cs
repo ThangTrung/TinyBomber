@@ -56,7 +56,6 @@ public class PlayerController : MonoBehaviour
     private static bool TryApplyMovement(Vector2 start, Vector2 target,
         Action<Vector2, Vector2> apply, Func<Vector2, bool> send)
     {
-        // Match the resolver's exact comparison so even the last step at a tile edge is applied.
         if (target.Equals(start)) return false;
         if (!send(target)) return false;
 

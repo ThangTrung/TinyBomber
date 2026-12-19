@@ -16,7 +16,6 @@ internal sealed record RoomMetrics(
 {
     internal IReadOnlyList<RoomMemberSample>? MemberSamples { get; init; }
 
-    // Called on the room owner. Only IDs, flags and immutable membership identities leave the worker.
     internal static RoomMetrics Capture(GameLogic room) => new RoomMetrics(room.Id, room.Phase, 0, 0, 0, 0, 0, room.RoundId)
     {
         MemberSamples = Array.AsReadOnly(room.Members.Select(slot => new RoomMemberSample(slot.id, slot.tcp.Membership,
@@ -100,6 +99,7 @@ internal sealed class ServerMetrics
         }
     }
 
+    private const double TickBudgetMs = 1000d / Constants.TICKS_PER_SEC;
     private readonly Accumulator actions = new();
     private readonly Accumulator rooms = new();
     private readonly Accumulator gameplay = new();
@@ -125,8 +125,6 @@ internal sealed class ServerMetrics
 
     internal void BeginTick(long timestamp)
     {
-        // Closing the previous interval here includes its monitoring work and scheduler delays.
-        // Gameplay counts in a snapshot are current; timing aggregates contain completed intervals.
         if (previousTickStart is long start && pendingBatch is ActionBatchMetrics batch)
         {
             double intervalMs = Stopwatch.GetElapsedTime(start, timestamp).TotalMilliseconds;
@@ -134,8 +132,8 @@ internal sealed class ServerMetrics
             requestedSleep += batch.RequestedSleepMs;
             overshoot += batch.SleepMs - batch.RequestedSleepMs;
             lateness += batch.DeadlineLatenessMs;
-            if (intervalMs - batch.SleepMs > 1000d / 30) workOverruns++;
-            if (intervalMs > 1000d / 30) intervalOverruns++;
+            if (intervalMs - batch.SleepMs > TickBudgetMs) workOverruns++;
+            if (intervalMs > TickBudgetMs) intervalOverruns++;
             double workMs = batch.ProcessingMs + pendingRoomMs;
             actions.Add(batch.ProcessingMs);
             rooms.Add(pendingRoomMs);

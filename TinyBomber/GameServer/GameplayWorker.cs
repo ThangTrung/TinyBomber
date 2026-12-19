@@ -4,7 +4,6 @@ namespace GameServer;
 
 internal sealed record RoomMembership(GameplayWorker Worker, int RoomId);
 
-// Only the worker thread reads or changes this dictionary and the rooms in it.
 internal sealed class GameplayWorker(int id)
 {
     private readonly Dictionary<int, GameLogic> rooms = new();

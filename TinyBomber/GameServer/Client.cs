@@ -42,8 +42,9 @@ namespace GameServer
             private byte[] receiveBuffer = null!;
             private TcpFrameReader frameReader = null!;
             private readonly Queue<(byte[] Frame, string Kind)> pendingWrites = new();
+            private const int EncryptedPositionAckBytes = 100;
             internal const int SendFrameLimit = 2048;
-            internal const int SendByteLimit = SendFrameLimit * 100; // encrypted V4 position ACK, checked by fixture
+            internal const int SendByteLimit = SendFrameLimit * EncryptedPositionAckBytes;
             private int pendingBytes, inFlightBytes;
             private int disconnectRequested;
             internal bool Closing => Retiring || Volatile.Read(ref disconnectRequested) != 0;
@@ -55,11 +56,7 @@ namespace GameServer
             private volatile bool closed;
             internal volatile bool Retiring;
             internal volatile RoomMembership? Membership;
-            // Coordinator-owned while a membership change is in flight.
             internal GameplayWorker? PendingOwner;
-
-            // The coordinator grants a session before publishing its gameplay route.
-            // Stable throughout membership, including worker cleanup.
             internal volatile byte[]? SessionToken;
             private long? lastHeartbeatProof;
             private int highWater, inFlight;
@@ -136,7 +133,6 @@ namespace GameServer
             {
                 if (!HeartbeatIsDue(now) || HeartbeatHasExpired(now)) return;
 
-                // Consume elapsed send windows without enqueuing a burst after an update-thread stall.
                 heartbeatAttempt = (now - lastHeartbeatProof!.Value) / HeartbeatInterval;
                 long sequence = pendingChallenge ?? checked(heartbeatSequence + 1);
                 if (!(queuePing?.Invoke(sequence) ?? ServerSend.HeartbeatPing(this, sequence))) return;
@@ -388,16 +384,12 @@ namespace GameServer
                         return;
                     }
 
-                    // Only one read per connection. A handoff pauses dispatch of later TCP frames,
-                    // including complete frames already coalesced in this one bounded read buffer.
                     Task handoff = Task.CompletedTask;
                     List<byte[]>? following = null;
                     try
                     {
                         frameReader.Feed(receiveBuffer.AsSpan(0, _byteLength), frame =>
                         {
-                            // Once a frame is deferred, its successors must stay behind it even if
-                            // the handoff completes while Feed is still parsing this read.
                             if (following == null && handoff.IsCompletedSuccessfully) handoff = HandleFrame(frame);
                             else (following ??= new()).Add(frame);
                         });

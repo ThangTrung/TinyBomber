@@ -52,8 +52,6 @@ internal sealed class MetricsExporter
         worker = Task.Run(RunAsync);
     }
 
-    // Pending includes the snapshot currently being written plus the bounded queue.
-    // This method performs no I/O and never waits for queue capacity.
     internal bool TryEnqueue(ServerMetricsSnapshot snapshot)
     {
         Interlocked.Increment(ref pending);
@@ -79,7 +77,6 @@ internal sealed class MetricsExporter
         }
         catch (TimeoutException)
         {
-            // The worker retains ownership of its writers and can finish if blocked I/O resumes.
             return new MetricsExporterStopResult(false, ReadStatus());
         }
     }
@@ -151,7 +148,6 @@ internal sealed class MetricsExporter
                                 workers!.WriteLine(FormatWorkerCsv(snapshot, worker));
                             rooms!.Flush();
                             workers!.Flush();
-                            // The summary follows all room rows for this sample.
                             server!.WriteLine(FormatServerCsv(snapshot, droppedAtWrite));
                             server.Flush();
                             Interlocked.Exchange(ref lastCsvSampleId, snapshot.SampleId);

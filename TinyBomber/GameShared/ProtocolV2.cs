@@ -6,10 +6,6 @@ using System.Text;
 
 namespace GameShared
 {
-    /// <summary>
-    /// V2 wire contract. Create methods return complete encrypted frames, with a slot prefix on client UDP.
-    /// Read methods consume authenticated plaintext positioned at the packet ID, after the frame length.
-    /// </summary>
     public static class ProtocolV2
     {
         public const int Version = 2;
@@ -19,7 +15,6 @@ namespace GameShared
 
         private const int UdpRegistrationWireBytes = 88;
         private const int UdpMovementWireBytes = 104;
-        // Probe and position have different payload sizes but occupy the same number of AES blocks.
         private const int ServerUdpWireBytes = 100;
         private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
@@ -35,7 +30,6 @@ namespace GameShared
             return Seal(packet);
         }
 
-        // Bootstrap readers return the advertised version. Negotiation belongs to the caller.
         public static (int Version, int SlotId) ReadServerHello(Packet packet)
         {
             ReadHeader(packet, (int)ServerPackets.serverHello, 2 * sizeof(int));
@@ -131,7 +125,6 @@ namespace GameShared
             return (packet.ReadBytes(SessionTokenBytes), packet.ReadInt(), packet.ReadInt(), packet.ReadInt(), packet.ReadFloat(), packet.ReadFloat());
         }
 
-        /// <summary>Opens a client UDP frame. The slot prefix only selects a candidate connection.</summary>
         public static Packet OpenClientDatagram(byte[] datagram, out int slotId)
         {
             if (datagram.Length != UdpRegistrationWireBytes && datagram.Length != UdpMovementWireBytes)
@@ -142,7 +135,6 @@ namespace GameShared
             return packet;
         }
 
-        /// <summary>Opens a server UDP frame and positions the reader at the packet ID.</summary>
         public static Packet OpenServerDatagram(byte[] datagram)
         {
             if (datagram.Length != ServerUdpWireBytes)
@@ -151,7 +143,7 @@ namespace GameShared
             return OpenFrame(datagram);
         }
 
-        private static Packet Seal(Packet packet, int? slotId = null)
+        internal static Packet Seal(Packet packet, int? slotId = null)
         {
             packet.WriteLength();
             packet.EncryptPayload();
@@ -159,7 +151,7 @@ namespace GameShared
             return packet;
         }
 
-        private static Packet OpenFrame(byte[] frame)
+        internal static Packet OpenFrame(byte[] frame)
         {
             if (BinaryPrimitives.ReadInt32LittleEndian(frame) != frame.Length - sizeof(int))
                 throw new InvalidDataException("UDP frame length does not match the datagram.");
@@ -188,7 +180,7 @@ namespace GameShared
                 throw new InvalidDataException("Unexpected v2 packet ID.");
         }
 
-        private static Packet CreateTokenPacket(int id, byte[] token)
+        internal static Packet CreateTokenPacket(int id, byte[] token)
         {
             RequireSize(token, SessionTokenBytes, nameof(token));
             var packet = new Packet(id);

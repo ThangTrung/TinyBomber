@@ -5,7 +5,6 @@ namespace GameShared
     public class Constants
     {
         public const int TICKS_PER_SEC = 30;
-        public const int MS_PER_TICK = 1000 / TICKS_PER_SEC;
 
         public const int PORT = 26950;
         public const int UDP_PORT = PORT + 1;
@@ -14,7 +13,9 @@ namespace GameShared
         public const int DATA_BUFFER_SIZE = 4096;
 
         public const int MAP_WIDTH = 17;
-        public const int MAP_HEIGHT = 15;   
+        public const int MAP_HEIGHT = 15;
+        public const int GRID_ORIGIN_X = 9;
+        public const int GRID_ORIGIN_Y = 8;
 
         public static readonly byte[] ENCRYPTION_KEY = new byte[16]
         {
@@ -22,6 +23,7 @@ namespace GameShared
             0x19, 0x2A, 0x3B, 0x4C, 0x5D, 0x6E, 0x7F, 0x80
         };
 
+        public const int AES_BLOCK_SIZE = 16;
         public const int AES_IV_SIZE = 16;
         public const int HMAC_SIZE = 32;
     }
@@ -29,14 +31,15 @@ namespace GameShared
     public static class BombCollision
     {
         public const float PlayerRadius = 0.3f;
+        private const float TileHalfSize = 0.5f;
 
-        // Sweep the player's centre against the bomb cell expanded by the player's footprint.
         public static bool BlocksStep(int col, int row, float x, float y, float nextX, float nextY)
         {
-            float offsetX = x - (col - 8.5f), offsetY = y - (row - 7.5f);
-            float extent = 0.5f + PlayerRadius;
+            float offsetX = x - (col - (Constants.GRID_ORIGIN_X - TileHalfSize));
+            float offsetY = y - (row - (Constants.GRID_ORIGIN_Y - TileHalfSize));
+            float extent = TileHalfSize + PlayerRadius;
             if (Math.Abs(offsetX) < extent && Math.Abs(offsetY) < extent)
-                return false; // Already overlapping: allow the player to leave.
+                return false;
             float enter = 0f, exit = 1f;
             return ClipAxis(offsetX, nextX - x, extent, ref enter, ref exit)
                 && ClipAxis(offsetY, nextY - y, extent, ref enter, ref exit);
