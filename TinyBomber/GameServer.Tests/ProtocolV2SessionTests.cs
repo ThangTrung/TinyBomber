@@ -94,6 +94,7 @@ public sealed class ProtocolV2SessionTests
     {
         var slot = new Client(int.MaxValue);
         var first = slot.tcp;
+        first.SessionToken = ProtocolV2.NewSessionToken();
         MethodInfo handleFrame = typeof(Client.TCP).GetMethod("HandleFrame",
             BindingFlags.Instance | BindingFlags.NonPublic)!;
         using var createRoom = new Packet((int)ClientPackets.createRoom);
@@ -131,6 +132,98 @@ public sealed class ProtocolV2SessionTests
         {
             TestHost.Disconnect(slot.id, slot.tcp);
             Server.clients.Remove(slot.id);
+        }
+    }
+
+    [Fact]
+    public void UnauthenticatedCreateAndJoinRoomDoNotEnqueueControlActions()
+    {
+        var slot = new Client(int.MaxValue);
+        MethodInfo handleFrame = typeof(Client.TCP).GetMethod("HandleFrame",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        using var createRoom = new Packet((int)ClientPackets.createRoom);
+        createRoom.WriteLength();
+        createRoom.EncryptPayload();
+        using var joinRoom = new Packet((int)ClientPackets.joinRoom);
+        joinRoom.Write(1);
+        joinRoom.WriteLength();
+        joinRoom.EncryptPayload();
+
+        TestHost.Pump();
+        Server.clients.Add(slot.id, slot);
+        try
+        {
+            Assert.Null(slot.tcp.SessionToken);
+            handleFrame.Invoke(slot.tcp, new object[] { createRoom.ToArray() });
+            handleFrame.Invoke(slot.tcp, new object[] { joinRoom.ToArray() });
+            Assert.Equal(0, TestHost.Waiting);
+        }
+        finally
+        {
+            Server.clients.Remove(slot.id);
+        }
+    }
+
+    [Fact]
+    public async Task NatRebindingUpdatesEndpointOnlyForConfirmedValidTokenAndRejectsSpoofing()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        var ports = Server.Start(2, IPAddress.Loopback, 0, 0, workers: 1, monitoring: false);
+        try
+        {
+            using var peer = await HandshakeDeadlineTests.Peer.OpenAsync(ports.TcpPort, token);
+            byte[] nonce = await peer.BeginUdpAsync(ports.UdpPort, token);
+
+            var slot = Server.clients[peer.SlotId];
+            var originalEndpoint = Assert.IsType<IPEndPoint>(slot.udp.endPoint);
+
+            // Before UdpConfirmed: different endpoint with valid token must NOT rebind.
+            using var preConfirmOther = new UdpClient();
+            preConfirmOther.Connect(IPAddress.Loopback, ports.UdpPort);
+            using (var earlyProbe = ProtocolV3.CreateUdpHealthProbe(peer.SlotId, peer.SessionToken, 1))
+                await preConfirmOther.SendAsync(earlyProbe.ToArray(), token);
+            await Task.Delay(80, token);
+            Assert.Equal(originalEndpoint, slot.udp.endPoint);
+
+            // Complete handshake so client is confirmed.
+            using (var confirm = ProtocolV2.CreateUdpConfirm(peer.SessionToken, nonce))
+                await peer.Stream.WriteAsync(confirm.ToArray(), token);
+            using (var ready = await peer.ReadAsync(ServerPackets.lobbyReady, token, leaveId: true))
+                ProtocolV2.ReadLobbyReady(ready);
+            Assert.True(slot.UdpConfirmed);
+
+            // Spoofed wrong token and tampered HMAC from a different endpoint must NOT rebind.
+            using var attacker = new UdpClient();
+            attacker.Connect(IPAddress.Loopback, ports.UdpPort);
+            using (var wrongTokenProbe = ProtocolV3.CreateUdpHealthProbe(peer.SlotId, Different(peer.SessionToken), 2))
+                await attacker.SendAsync(wrongTokenProbe.ToArray(), token);
+            using (var validProbe = ProtocolV3.CreateUdpHealthProbe(peer.SlotId, peer.SessionToken, 3))
+            {
+                byte[] tampered = validProbe.ToArray();
+                tampered[^1] ^= 0xFF;
+                await attacker.SendAsync(tampered, token);
+            }
+            await Task.Delay(80, token);
+            Assert.Equal(originalEndpoint, slot.udp.endPoint);
+
+            // Valid authenticated datagram from a new NAT endpoint MUST rebind and echo to the new endpoint.
+            using var rebound = new UdpClient();
+            rebound.Connect(IPAddress.Loopback, ports.UdpPort);
+            var expectedRebound = (IPEndPoint)rebound.Client.LocalEndPoint!;
+            using (var validProbe = ProtocolV3.CreateUdpHealthProbe(peer.SlotId, peer.SessionToken, 4))
+                await rebound.SendAsync(validProbe.ToArray(), token);
+
+            var reply = await rebound.ReceiveAsync(token);
+            using var echoPacket = ProtocolV3.OpenServerDatagram(reply.Buffer);
+            var echo = ProtocolV3.ReadUdpHealthEcho(echoPacket);
+            Assert.Equal(peer.SessionToken, echo.Token);
+            Assert.Equal(4L, echo.Sequence);
+            Assert.Equal(expectedRebound, slot.udp.endPoint);
+        }
+        finally
+        {
+            Server.Shutdown();
         }
     }
 

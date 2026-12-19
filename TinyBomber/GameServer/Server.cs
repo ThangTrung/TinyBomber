@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
+using System.Threading.Channels;
 using GameShared;
 
 namespace GameServer
@@ -14,6 +15,13 @@ namespace GameServer
         public static int MaxConnections { get; private set; }
         public static int Port { get; private set; }
         internal static volatile Dictionary<int, Client> clients = new();
+        private static volatile Client[] slotTable = Array.Empty<Client>();
+
+        private const int UdpSocketBufferSize = 4 * 1024 * 1024;
+        private const int UdpSendQueueCapacity = 65_536;
+        private const int UdpSendWorkerCount = 4;
+        private static readonly long ConnectionScanInterval = Stopwatch.Frequency / 4; // 4 Hz (250 ms)
+        private readonly record struct UdpSendItem(byte[] Data, IPEndPoint EndPoint, SocketAddress? Address);
 
         private static readonly int finalPositionIdleMs =
             int.TryParse(Environment.GetEnvironmentVariable("TINYBOMBER_FINAL_POSITION_IDLE_MS"), out int delay) &&
@@ -22,6 +30,11 @@ namespace GameServer
 
         private static TcpListener tcpListener = null!;
         private static UdpClient udpSocket = null!;
+        private static Channel<UdpSendItem>? udpSendChannel;
+        private static Thread[]? udpSendThreads;
+        private static CancellationTokenSource? udpCts;
+        private static Task? udpReceiveTask;
+        private static IDisposable? timerPeriodScope;
         private static Thread updateThread = null!;
         private static volatile bool isRunning = false;
         private static volatile bool stopping;
@@ -34,7 +47,7 @@ namespace GameServer
         private static volatile ServerMetricsSnapshot? latest;
         private static bool metricsErrorReported;
         private static bool collectMetrics;
-        private static long lastCapacityWarning, lastUdpSendWarning, lastUdpReceiveWarning, lastOverloadWarning;
+        private static long lastCapacityWarning, lastUdpSendWarning, lastUdpReceiveWarning, lastTcpAcceptWarning, lastOverloadWarning;
         private static long sampleId;
         private static ProcessMetricsSampler? processMetrics;
         private static volatile MetricsExporter? exporter;
@@ -61,7 +74,16 @@ namespace GameServer
             sampleId = 0;
             Rooms = new RoomCoordinator(workers, finalPositionIdleMs);
             // Publish the fully populated slot table in one step; late callbacks may still hold the old table.
-            clients = Enumerable.Range(1, maxConnections).ToDictionary(id => id, id => new Client(id));
+            var slots = new Client[maxConnections + 1];
+            var map = new Dictionary<int, Client>(maxConnections);
+            for (int id = 1; id <= maxConnections; id++)
+            {
+                var client = new Client(id);
+                slots[id] = client;
+                map[id] = client;
+            }
+            slotTable = slots;
+            clients = map;
 
             tcpListener = new TcpListener(address, tcpPort);
             tcpListener.Start();
@@ -72,54 +94,136 @@ namespace GameServer
             {
                 udpSocket = new UdpClient(new IPEndPoint(address, udpPort));
                 udpSocket.DontFragment = true;
+                udpSocket.Client.ReceiveBufferSize = UdpSocketBufferSize;
+                udpSocket.Client.SendBufferSize = UdpSocketBufferSize;
+                if (OperatingSystem.IsWindows())
+                {
+                    const int SioUdpConnReset = -1744830452;
+                    udpSocket.Client.IOControl((IOControlCode)SioUdpConnReset, new byte[] { 0, 0, 0, 0 }, null);
+                }
             }
             catch (Exception ex)
             {
                 tcpListener.Stop();
+                slotTable = Array.Empty<Client>();
                 Console.WriteLine($"[ERROR] Khong the tao UDP socket: {ex.Message}");
                 throw;
             }
 
             int boundUdpPort = ((IPEndPoint)udpSocket.Client.LocalEndPoint!).Port;
             Console.WriteLine($"[THANH CONG] UDP socket da mo tren cong {boundUdpPort}.");
+            timerPeriodScope = TickPacer.EnableHighResolutionTimer();
+            StartUdpSender(udpSocket);
             StartUpdateLoop(metricsCsv);
             tcpListener.BeginAcceptTcpClient(TCPConnectCallback, tcpListener);
-            udpSocket.BeginReceive(UDPReceiveCallback, udpSocket);
+            udpCts = new CancellationTokenSource();
+            var receiver = udpSocket;
+            var receiveToken = udpCts.Token;
+            udpReceiveTask = Task.Run(() => RunUdpReceiveLoopAsync(receiver, receiveToken));
             return (Port, boundUdpPort);
         }
 
-        private static void UDPReceiveCallback(IAsyncResult _result)
+        private static void StartUdpSender(UdpClient sender)
         {
-            var endpoint = new IPEndPoint(IPAddress.Any, 0);
-            byte[]? data = null;
+            var channel = Channel.CreateBounded<UdpSendItem>(new BoundedChannelOptions(UdpSendQueueCapacity)
+            {
+                SingleReader = false,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.Wait
+            });
+            udpSendChannel = channel;
+            var counters = Network;
+            var threads = new Thread[UdpSendWorkerCount];
+            for (int i = 0; i < threads.Length; i++)
+            {
+                var thread = new Thread(() => RunUdpSendLoop(sender, channel, counters))
+                {
+                    Name = $"UdpSender-{i}",
+                    IsBackground = true
+                };
+                thread.Start();
+                threads[i] = thread;
+            }
+            udpSendThreads = threads;
+        }
+
+        private static void RunUdpSendLoop(UdpClient sender, Channel<UdpSendItem> channel, NetworkMetrics counters)
+        {
+            var socket = sender.Client;
+            var reader = channel.Reader;
             try
             {
-                var receiver = (UdpClient)_result.AsyncState!;
-                data = receiver.EndReceive(_result, ref endpoint!);
-                if (receiver != udpSocket || stopping) return;
-                EventMetrics.Record(ServerEvent.UdpDatagramReceived);
-                Network.RecordUdpReceive(data.Length);
+                while (reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+                {
+                    while (reader.TryRead(out var item))
+                    {
+                        SendUdpPacket(socket, counters, item);
+                    }
+                }
             }
-            catch (ObjectDisposedException) when (!isRunning || stopping || !ReferenceEquals(_result.AsyncState, udpSocket)) { return; }
-            catch (SocketException ex)
+            catch (Exception) when (stopping || !isRunning || !ReferenceEquals(sender, udpSocket))
             {
-                if (isRunning && ShouldLog(ref lastUdpReceiveWarning)) Console.Error.WriteLine($"[UDP Receive Warning] {ex.Message}");
+                // Expected when channel completes or socket closes during shutdown.
             }
+        }
 
-            if (!isRunning || stopping) return;
+        private static void SendUdpPacket(Socket socket, NetworkMetrics counters, UdpSendItem item)
+        {
             try
             {
-                var receiver = (UdpClient)_result.AsyncState!;
-                receiver.BeginReceive(UDPReceiveCallback, receiver);
+                int sent = item.Address != null
+                    ? socket.SendTo(item.Data.AsSpan(), SocketFlags.None, item.Address)
+                    : socket.SendTo(item.Data, 0, item.Data.Length, SocketFlags.None, item.EndPoint);
+                counters.RecordUdpSend(sent);
+                EventMetrics.Record(ServerEvent.UdpDatagramSent);
             }
-            catch (ObjectDisposedException) when (!isRunning || stopping || !ReferenceEquals(_result.AsyncState, udpSocket)) { return; }
-            catch (SocketException ex)
+            catch (Exception ex)
             {
-                if (isRunning && ShouldLog(ref lastUdpReceiveWarning)) Console.Error.WriteLine($"[UDP Receive Warning] {ex.Message}");
-                return;
+                counters.RecordUdpSendError();
+                if (ShouldLog(ref lastUdpSendWarning))
+                    Console.Error.WriteLine($"[ERROR] Loi gui UDP toi {item.EndPoint}: {ex.Message}");
             }
+        }
 
-            if (data != null) HandleUdpDatagram(data, endpoint, (UdpClient)_result.AsyncState!);
+        private static async Task RunUdpReceiveLoopAsync(UdpClient receiver, CancellationToken token)
+        {
+            var socket = receiver.Client;
+            var buffer = new byte[Constants.DATA_BUFFER_SIZE];
+            EndPoint anyEndPoint = new IPEndPoint(IPAddress.Any, 0);
+            while (isRunning && !stopping && ReferenceEquals(receiver, udpSocket))
+            {
+                try
+                {
+                    var result = await socket.ReceiveFromAsync(buffer, SocketFlags.None, anyEndPoint, token).ConfigureAwait(false);
+                    if (!ReferenceEquals(receiver, udpSocket) || stopping) break;
+                    int length = result.ReceivedBytes;
+                    EventMetrics.Record(ServerEvent.UdpDatagramReceived);
+                    Network.RecordUdpReceive(length);
+                    byte[] datagram = new byte[length];
+                    Buffer.BlockCopy(buffer, 0, datagram, 0, length);
+                    HandleUdpDatagram(datagram, (IPEndPoint)result.RemoteEndPoint, receiver);
+                }
+                catch (OperationCanceledException) when (!isRunning || stopping || !ReferenceEquals(receiver, udpSocket))
+                {
+                    break;
+                }
+                catch (ObjectDisposedException) when (!isRunning || stopping || !ReferenceEquals(receiver, udpSocket))
+                {
+                    break;
+                }
+                catch (SocketException ex)
+                {
+                    if (!isRunning || stopping || !ReferenceEquals(receiver, udpSocket)) break;
+                    if (ShouldLog(ref lastUdpReceiveWarning))
+                        Console.Error.WriteLine($"[UDP Receive Warning] {ex.Message}");
+                }
+                catch (Exception ex)
+                {
+                    if (!isRunning || stopping || !ReferenceEquals(receiver, udpSocket)) break;
+                    if (ShouldLog(ref lastUdpReceiveWarning))
+                        Console.Error.WriteLine($"[UDP Receive Warning] {ex.Message}");
+                }
+            }
         }
 
         private static void HandleUdpDatagram(byte[] data, IPEndPoint endpoint, UdpClient receiver)
@@ -127,20 +231,17 @@ namespace GameServer
             if (data.Length <= sizeof(int)) { EventMetrics.Record(ServerEvent.UdpMalformed); return; }
             int slotId = BinaryPrimitives.ReadInt32LittleEndian(data);
             if (slotId < 1 || slotId > MaxConnections) return;
+            if (!ReferenceEquals(receiver, udpSocket) || (isRunning && stopping)) return;
 
-            Client slot;
-            Client.TCP connection;
-            Client.UDP udp;
-            lock (slotLock)
-            {
-                if (receiver != udpSocket || !clients.TryGetValue(slotId, out var current)) return;
-                slot = current;
-                connection = slot.tcp;
-                if (connection.socket == null || connection.Closing || (isRunning && stopping)) return;
-                udp = slot.udp;
-            }
+            var table = slotTable;
+            Client? slot = (uint)slotId < (uint)table.Length ? table[slotId] : null;
+            if (slot == null && !isRunning) clients.TryGetValue(slotId, out slot);
+            if (slot == null) return;
+
+            Client.TCP connection = slot.tcp;
+            if (connection.socket == null || connection.Closing) return;
+            Client.UDP udp = slot.udp;
             var membership = connection.Membership;
-            if (udp.endPoint is IPEndPoint bound && !endpoint.Equals(bound)) return;
 
             try
             {
@@ -150,8 +251,9 @@ namespace GameServer
                 {
                     case ClientPackets.udpRegistration:
                         byte[] token = ProtocolV2.ReadUdpRegistration(packet);
+                        if (udp.endPoint is IPEndPoint bound && !endpoint.Equals(bound)) return;
                         if (!ServerHandle.HasToken(connection, token) || Interlocked.Exchange(ref connection.RegistrationPending, 1) != 0) return;
-                        Rooms.Control.EnqueueAction(() =>
+                        if (!Rooms.Control.TryEnqueueControl(() =>
                         {
                             try
                             {
@@ -159,21 +261,24 @@ namespace GameServer
                                     ServerSend.UdpProbe(slot);
                             }
                             finally { Volatile.Write(ref connection.RegistrationPending, 0); }
-                        });
+                        }))
+                        {
+                            Volatile.Write(ref connection.RegistrationPending, 0);
+                        }
                         break;
                     case ClientPackets.udpPlayerMovementV4:
                         var orderedMove = ProtocolV4.ReadUdpPlayerMovement(packet);
                         EventMetrics.Record(ServerEvent.MoveUdp);
-                        if (!ServerHandle.HasToken(connection, orderedMove.Token) || !endpoint.Equals(udp.endPoint)) return;
+                        if (!AuthorizeUdpEndpoint(slot, connection, udp, endpoint, orderedMove.Token)) return;
                         connection.EnqueueGameplay(slot, membership, current => ServerHandle.UdpMovement(current, connection, udp,
                             endpoint, orderedMove.Token, orderedMove.RoomId, orderedMove.RoundId,
                             orderedMove.X, orderedMove.Y, moveSeq: orderedMove.MoveSeq), udp: true);
                         break;
                     case ClientPackets.udpHealthProbe:
                         var probe = ProtocolV3.ReadUdpHealthProbe(packet);
-                        if (!ServerHandle.HasToken(connection, probe.Token) || !endpoint.Equals(udp.endPoint) ||
+                        if (!AuthorizeUdpEndpoint(slot, connection, udp, endpoint, probe.Token) ||
                             Interlocked.Exchange(ref connection.ProbePending, 1) != 0) return;
-                        Rooms.Control.EnqueueAction(() =>
+                        if (!Rooms.Control.TryEnqueueControl(() =>
                         {
                             try
                             {
@@ -181,7 +286,10 @@ namespace GameServer
                                     ServerHandle.UdpHealthProbe(slot, connection, udp, endpoint, probe.Token, probe.Sequence);
                             }
                             finally { Volatile.Write(ref connection.ProbePending, 0); }
-                        });
+                        }))
+                        {
+                            Volatile.Write(ref connection.ProbePending, 0);
+                        }
                         break;
                 }
             }
@@ -191,44 +299,45 @@ namespace GameServer
             }
         }
 
-        public static void SendUDPData(IPEndPoint _clientEndPoint, Packet _packet)
+        internal static bool AuthorizeUdpEndpoint(Client slot, Client.TCP connection, Client.UDP udp, IPEndPoint endpoint, byte[] token)
+        {
+            if (!ServerHandle.HasToken(connection, token)) return false;
+            var bound = udp.endPoint;
+            if (bound == null) return false;
+            if (endpoint.Equals(bound)) return true;
+            if (!slot.UdpConfirmed) return false;
+            udp.Rebind(endpoint);
+            return true;
+        }
+
+        public static void SendUDPData(IPEndPoint _clientEndPoint, Packet _packet) =>
+            SendUDPData(_clientEndPoint, null, _packet);
+
+        internal static void SendUDPData(IPEndPoint _clientEndPoint, SocketAddress? _socketAddress, Packet _packet)
         {
             var sender = udpSocket;
             var counters = Network;
             if (_clientEndPoint == null || sender == null) return;
 
-            try
+            byte[] data = _packet.ToArray();
+            var item = new UdpSendItem(data, _clientEndPoint, _socketAddress);
+            var channel = udpSendChannel;
+            if (channel != null && isRunning && !stopping)
             {
-                byte[] data = _packet.ToArray();
-                try
-                {
-                    sender.BeginSend(data, data.Length, _clientEndPoint, UdpSendCallback, (sender, counters));
-                }
-                catch
-                {
-                    counters.RecordUdpSendError();
-                    throw;
-                }
+                if (!channel.Writer.TryWrite(item)) counters.RecordUdpSendError();
+                return;
             }
-            catch (Exception _ex)
-            {
-                if (ShouldLog(ref lastUdpSendWarning)) Console.Error.WriteLine($"[ERROR] Loi gui UDP toi {_clientEndPoint}: {_ex.Message}");
-            }
-        }
 
-        private static void UdpSendCallback(IAsyncResult result)
-        {
-            var (sender, counters) = ((UdpClient, NetworkMetrics))result.AsyncState!;
-            try
+            // Direct send fallback for unit tests that inject udpSocket without starting Server.Start.
+            Socket? socket;
+            try { socket = sender.Client; }
+            catch (ObjectDisposedException)
             {
-                counters.RecordUdpSend(sender.EndSend(result));
-                EventMetrics.Record(ServerEvent.UdpDatagramSent);
-            }
-            catch (Exception)
-            {
-                // Completion belongs to this socket operation, independent of client slots.
                 counters.RecordUdpSendError();
+                return;
             }
+            if (socket == null) { counters.RecordUdpSendError(); return; }
+            SendUdpPacket(socket, counters, item);
         }
 
         private static void StartUpdateLoop(bool metricsCsv)
@@ -260,6 +369,7 @@ namespace GameServer
         {
             var dueConnections = new List<(int Id, Client.TCP Connection)>();
             long deadline = Stopwatch.GetTimestamp() + TickPacer.Period;
+            long nextConnectionScan = Stopwatch.GetTimestamp();
             long window = 0;
             long requestedAt = Stopwatch.GetTimestamp();
             bool awaitingSnapshots = false;
@@ -276,7 +386,11 @@ namespace GameServer
                             if (slot.tcp.socket != null) Disconnect(slot.id, slot.tcp);
                     }
                 }
-                else UpdateConnections(now, dueConnections);
+                else if (now >= nextConnectionScan)
+                {
+                    UpdateConnections(now, dueConnections);
+                    nextConnectionScan = now + ConnectionScanInterval;
+                }
 
                 var batch = Rooms.Control.DrainActions();
                 if (shutdownRequested && clients.Values.All(s => s.tcp.socket == null)) return;
@@ -419,7 +533,22 @@ namespace GameServer
                 throw new TimeoutException("Session coordinator did not finish room cleanup.");
             foreach (var worker in Rooms.Workers) worker.Stop();
             isRunning = false;
+            udpSendChannel?.Writer.TryComplete();
+            udpCts?.Cancel();
             udpSocket?.Close();
+            if (udpSendThreads != null)
+            {
+                foreach (var thread in udpSendThreads) thread.Join(TimeSpan.FromSeconds(2));
+            }
+            try { udpReceiveTask?.Wait(TimeSpan.FromSeconds(2)); } catch (Exception) { }
+            udpSendChannel = null;
+            udpSendThreads = null;
+            udpReceiveTask = null;
+            udpCts?.Dispose();
+            udpCts = null;
+            slotTable = Array.Empty<Client>();
+            timerPeriodScope?.Dispose();
+            timerPeriodScope = null;
             processMetrics?.Dispose();
             processMetrics = null;
             if (exporter != null)
@@ -434,27 +563,37 @@ namespace GameServer
 
         private static void TCPConnectCallback(IAsyncResult _result)
         {
-            TcpClient _client;
+            var listener = (TcpListener)_result.AsyncState!;
+            TcpClient? _client = null;
             try
             {
-                var listener = (TcpListener)_result.AsyncState!;
                 _client = listener.EndAcceptTcpClient(_result);
-                if (listener != tcpListener || stopping) { _client.Close(); return; }
             }
-            catch (Exception) when (!isRunning || stopping || !ReferenceEquals(_result.AsyncState, tcpListener))
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
             {
-                return;
+                if (!isRunning || stopping || !ReferenceEquals(listener, tcpListener)) return;
+                if (ShouldLog(ref lastTcpAcceptWarning))
+                    Console.Error.WriteLine($"[TCP Accept Warning] {ex.Message}");
             }
-            try
+
+            if (isRunning && !stopping && ReferenceEquals(listener, tcpListener))
             {
-                var listener = (TcpListener)_result.AsyncState!;
-                listener.BeginAcceptTcpClient(TCPConnectCallback, listener);
+                try
+                {
+                    listener.BeginAcceptTcpClient(TCPConnectCallback, listener);
+                }
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+                {
+                    if (isRunning && !stopping && ReferenceEquals(listener, tcpListener) &&
+                        ShouldLog(ref lastTcpAcceptWarning))
+                        Console.Error.WriteLine($"[TCP Accept Rearm Error] {ex.Message}");
+                    _client?.Close();
+                    return;
+                }
             }
-            catch (Exception) when (!isRunning || stopping || !ReferenceEquals(_result.AsyncState, tcpListener))
-            {
-                _client.Close();
-                return;
-            }
+
+            if (_client == null) return;
+            if (!ReferenceEquals(listener, tcpListener) || stopping) { _client.Close(); return; }
 
             Client.TCP? connection = null;
             int slotId = 0;
@@ -513,7 +652,7 @@ namespace GameServer
         internal static void QueueDisconnect(int id, Client.TCP connection, string? reason = null)
         {
             if (!connection.RequestDisconnectOnce()) return;
-            Rooms.Control.EnqueueAction(() =>
+            Rooms.Control.EnqueueSystemAction(() =>
             {
                 if (reason != null && (BenchmarkMetricsEnabled || ShouldLog(ref lastOverloadWarning)))
                     Console.Error.WriteLine($"[OVERLOAD] slot={id} reason={reason}");

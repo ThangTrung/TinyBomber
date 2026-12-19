@@ -40,11 +40,14 @@ internal sealed class RoomCoordinator
     internal Task ChangeRoom(Client slot, Client.TCP connection, RoomOperation operation, int roomId)
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Control.EnqueueAction(() =>
+        if (!Control.TryEnqueueControl(() =>
         {
             try { BeginChange(slot, connection, operation, roomId, completion); }
             catch (Exception error) { completion.TrySetException(error); throw; }
-        });
+        }))
+        {
+            return Task.CompletedTask;
+        }
         return completion.Task;
     }
 
@@ -78,7 +81,7 @@ internal sealed class RoomCoordinator
 
         var owner = worker!;
         connection.PendingOwner = owner;
-        owner.Actions.EnqueueAction(() =>
+        owner.Actions.EnqueueSystemAction(() =>
         {
             bool remove = false;
             try
@@ -101,7 +104,7 @@ internal sealed class RoomCoordinator
             catch (Exception failure) { completion.TrySetException(failure); throw; }
             finally
             {
-                Control.EnqueueAction(() =>
+                Control.EnqueueSystemAction(() =>
                 {
                     if (remove) Forget(roomId);
                     connection.PendingOwner = null;
@@ -140,13 +143,14 @@ internal sealed class RoomCoordinator
         {
             if (slot.Room != null || slot.player != null)
             {
-                Console.Error.WriteLine($"[CLEANUP_FAILED] slot={slot.id} has room/player state without an owner; slot retained.");
-                return;
+                Console.Error.WriteLine($"[CLEANUP_FAILED] slot={slot.id} has room/player state without an owner; forcing slot release.");
+                slot.Room = null;
+                slot.player = null;
             }
             releaseSlot();
             return;
         }
-        owner.Actions.EnqueueAction(() =>
+        owner.Actions.EnqueueSystemAction(() =>
         {
             var room = slot.Room;
             int slotId = slot.id;
@@ -155,13 +159,20 @@ internal sealed class RoomCoordinator
             try { empty = owner.Detach(slot); }
             catch (Exception error)
             {
-                Control.EnqueueAction(() => Console.Error.WriteLine(
-                    $"[CLEANUP_FAILED] slot={slotId} worker={owner.Id} room={room?.Id} slot retained: {error}"));
+                connection.Membership = null;
+                slot.Room = null;
+                slot.player = null;
+                Control.EnqueueSystemAction(() =>
+                {
+                    Console.Error.WriteLine(
+                        $"[CLEANUP_FAILED] slot={slotId} worker={owner.Id} room={room?.Id} forcing slot release: {error}");
+                    releaseSlot();
+                });
                 return;
             }
             // The acknowledgement depends only on completed ownership changes.
 
-            Control.EnqueueAction(() =>
+            Control.EnqueueSystemAction(() =>
             {
                 if (empty) Forget(room!.Id);
                 releaseSlot();

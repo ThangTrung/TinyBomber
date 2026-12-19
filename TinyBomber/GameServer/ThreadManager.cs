@@ -11,9 +11,18 @@ namespace GameServer
         private List<(Action Run, bool Gameplay)> nextQueue = new();
         private readonly object queueLock = new();
         internal const int GameplayLimit = 256;
+        internal const int DefaultControlLimit = 16_384;
+        private readonly int controlLimit;
         private int gameplayOutstanding;
         internal int GameplayPeak { get; private set; }
         internal long GameplayRejected { get; private set; }
+        internal long ControlRejected { get; private set; }
+
+        internal ThreadManager(int controlLimit = DefaultControlLimit)
+        {
+            if (controlLimit <= 0) throw new ArgumentOutOfRangeException(nameof(controlLimit));
+            this.controlLimit = controlLimit;
+        }
 
         internal bool TryEnqueueGameplay(Action action)
         {
@@ -30,18 +39,33 @@ namespace GameServer
             }
         }
 
-        public void EnqueueAction(Action action)
+        internal bool TryEnqueueControl(Action action)
         {
             if (action == null)
             {
                 Console.WriteLine("[WARNING] Trying to enqueue null Action!");
-                return;
+                return false;
             }
 
             lock (queueLock)
             {
+                if (nextQueue.Count >= controlLimit)
+                {
+                    ControlRejected++;
+                    return false;
+                }
                 nextQueue.Add((action, false));
+                return true;
             }
+        }
+
+        public void EnqueueAction(Action action) => TryEnqueueControl(action);
+
+        // Unbounded enqueue reserved for server-initiated teardown/cleanup so disconnects never leak slots under load.
+        internal void EnqueueSystemAction(Action action)
+        {
+            if (action == null) return;
+            lock (queueLock) nextQueue.Add((action, false));
         }
 
         internal ActionBatchMetrics DrainActions()
