@@ -4,51 +4,203 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TinyBomber | Giám sát máy chủ</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("tb-monitor-theme");
+        var theme = saved === "light" || saved === "dark"
+          ? saved
+          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.dataset.theme = theme;
+      } catch (_) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/monitor.css">
   <script src="/monitor.js" defer></script>
 </head>
 <body>
-  <header class="masthead">
-    <div class="shell header">
-      <a class="brand" href="/" aria-label="TinyBomber"><span class="mark" aria-hidden="true">TB</span>TinyBomber</a>
-      <div class="server-meta"><span class="status" id="status" data-state="starting" role="status">Đang kết nối</span><span id="uptime">Uptime · N/A</span></div>
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="brand-group">
+        <a class="brand" href="/" aria-label="TinyBomber">
+          <span class="mark" aria-hidden="true">TB</span>
+          <span>TinyBomber</span>
+        </a>
+        <span class="divider" aria-hidden="true">/</span>
+        <span class="page-label">Giám sát máy chủ</span>
+      </div>
+      <div class="topbar-actions">
+        <span class="status" id="status" data-state="starting" role="status">Đang kết nối</span>
+        <span class="meta-mono" id="uptime">Uptime 00:00:00</span>
+        <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Chuyển giao diện Sáng / Tối" title="Chuyển giao diện Sáng / Tối">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+          <span id="theme-label">Tối</span>
+        </button>
+      </div>
     </div>
   </header>
+
   <main class="shell">
-    <h1>Giám sát máy chủ</h1>
-    <p class="notice" id="notice" role="status" hidden></p>
-    <section class="overview" aria-label="Tổng quan">
-      <article><h2>Kết nối</h2><strong id="connections">N/A</strong><small>Client / giới hạn</small></article>
-      <article><h2>Phòng</h2><strong id="rooms-total">N/A</strong><small id="playing">N/A đang diễn ra</small></article>
-      <article><h2>Người chơi</h2><strong id="players">N/A</strong><small id="alive">N/A còn sống</small></article>
-      <article><h2>Ping trung bình</h2><strong id="ping">N/A</strong><small>Heartbeat RTT</small></article>
-      <article><h2>Tick rate</h2><strong id="tick">N/A</strong><small>Worker chậm nhất · mục tiêu 30 Hz</small></article>
-    </section>
-    <section class="telemetry">
-      <article class="panel traffic">
-        <div class="panel-heading"><div><h2>Lưu lượng mạng</h2><p>TCP + UDP · 60 giây gần nhất</p></div></div>
-        <div class="legend">
-          <div><span class="dot receive"></span>Nhận <strong id="rx">N/A</strong></div>
-          <div><span class="dot send"></span>Gửi <strong id="tx">N/A</strong></div>
+    <div class="notice" id="notice" role="alert" hidden>
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+        <line x1="12" y1="9" x2="12" y2="13"></line>
+        <line x1="12" y1="17" x2="12.01" y2="17"></line>
+      </svg>
+      <span id="notice-text"></span>
+    </div>
+
+    <!-- Zone 1: Overview & Alerts -->
+    <section class="zone" aria-label="Tổng quan và cảnh báo">
+      <div class="zone-header">
+        <h1 class="zone-title">Tổng quan &amp; cảnh báo</h1>
+        <span class="zone-meta" id="sample-meta">Cập nhật mỗi 1s</span>
+      </div>
+      <div class="overview-grid">
+        <article class="kpi-card" id="card-connections">
+          <div class="kpi-head"><h2>Kết nối</h2></div>
+          <strong class="kpi-value" id="connections">N/A</strong>
+          <small class="kpi-sub">Client / giới hạn</small>
+        </article>
+        <article class="kpi-card" id="card-rooms">
+          <div class="kpi-head"><h2>Phòng</h2></div>
+          <strong class="kpi-value" id="rooms-total">N/A</strong>
+          <small class="kpi-sub" id="playing">N/A đang diễn ra</small>
+        </article>
+        <article class="kpi-card" id="card-players">
+          <div class="kpi-head"><h2>Người chơi</h2></div>
+          <strong class="kpi-value" id="players">N/A</strong>
+          <small class="kpi-sub" id="alive">N/A còn sống</small>
+        </article>
+        <article class="kpi-card" id="card-ping">
+          <div class="kpi-head"><h2>Ping trung bình</h2></div>
+          <strong class="kpi-value" id="ping">N/A</strong>
+          <small class="kpi-sub">Heartbeat RTT</small>
+        </article>
+        <article class="kpi-card" id="card-tick">
+          <div class="kpi-head"><h2>Tick rate</h2></div>
+          <strong class="kpi-value" id="tick">N/A</strong>
+          <small class="kpi-sub">Chậm nhất · mục tiêu 30 Hz</small>
+        </article>
+      </div>
+
+      <article class="panel resources-panel" id="card-resources" aria-label="Tài nguyên tiến trình">
+        <div class="resource-item" id="res-cpu">
+          <div class="resource-head">
+            <span class="resource-label">CPU Tiến trình</span>
+            <strong class="resource-value" id="cpu">N/A</strong>
+          </div>
+          <div class="meter-track" aria-hidden="true">
+            <div class="meter-fill" id="cpu-fill"></div>
+          </div>
+          <progress id="cpu-bar" max="100" aria-label="Phần trăm CPU" hidden></progress>
         </div>
-        <canvas id="traffic" role="img" aria-label="Biểu đồ tốc độ nhận và gửi của máy chủ"></canvas>
-      </article>
-      <article class="panel resources">
-        <div class="panel-heading"><div><h2>Tài nguyên</h2><p>Tiến trình GameServer</p></div></div>
-        <div class="resource"><span>CPU</span><strong id="cpu">N/A</strong><progress id="cpu-bar" max="100" aria-label="Phần trăm CPU" hidden></progress></div>
-        <div class="resource"><span>RAM</span><strong id="ram">N/A</strong><small>Working set</small></div>
+        <div class="resource-sep" aria-hidden="true"></div>
+        <div class="resource-item">
+          <div class="resource-head">
+            <span class="resource-label">RAM (Working Set)</span>
+            <strong class="resource-value" id="ram">N/A</strong>
+          </div>
+          <small class="kpi-sub">Bộ nhớ tiến trình GameServer</small>
+        </div>
       </article>
     </section>
-    <section class="tables">
-      <article class="panel">
-        <div class="panel-heading"><h2>Gameplay Worker</h2></div>
-        <div class="table-scroll"><table><thead><tr><th scope="col">ID</th><th scope="col">Phòng</th><th scope="col">Thành viên</th><th scope="col">Tick rate</th><th scope="col">Trạng thái</th></tr></thead>
-          <tbody id="worker-rows"><tr><td colspan="5">Đang chờ dữ liệu</td></tr></tbody></table></div>
+
+    <!-- Zone 2: Real-Time Network Traffic Chart -->
+    <section class="zone" aria-label="Biểu đồ thời gian thực">
+      <article class="panel chart-panel">
+        <div class="panel-heading">
+          <div>
+            <h2>Lưu lượng mạng</h2>
+            <p>TCP + UDP · 60 giây gần nhất</p>
+          </div>
+          <div class="legend">
+            <div class="legend-item">
+              <span class="swatch receive" aria-hidden="true"></span>
+              <span class="legend-label">Nhận</span>
+              <strong id="rx">N/A</strong>
+            </div>
+            <div class="legend-item">
+              <span class="swatch send" aria-hidden="true"></span>
+              <span class="legend-label">Gửi</span>
+              <strong id="tx">N/A</strong>
+            </div>
+          </div>
+        </div>
+        <div class="chart-wrap">
+          <canvas id="traffic" role="img" aria-label="Biểu đồ tốc độ nhận và gửi của máy chủ"></canvas>
+          <div class="chart-tooltip" id="chart-tooltip" hidden>
+            <div class="tooltip-time" id="tooltip-time"></div>
+            <div class="tooltip-row"><span class="swatch receive"></span><span>Nhận</span><strong id="tooltip-rx"></strong></div>
+            <div class="tooltip-row"><span class="swatch send"></span><span>Gửi</span><strong id="tooltip-tx"></strong></div>
+          </div>
+        </div>
       </article>
+    </section>
+
+    <!-- Zone 3: Details -->
+    <section class="zone tables-grid" aria-label="Chi tiết hệ thống">
       <article class="panel">
-        <div class="panel-heading"><h2>Phòng chơi</h2><input type="search" id="room-filter" inputmode="numeric" placeholder="Tìm Room ID" aria-label="Tìm Room ID"></div>
-        <div class="table-scroll room-scroll"><table><thead><tr><th scope="col">Room ID</th><th scope="col">Thành viên</th><th scope="col">Còn sống</th><th scope="col">Trạng thái</th></tr></thead>
-          <tbody id="room-rows"><tr><td colspan="4">Đang chờ dữ liệu</td></tr></tbody></table></div>
+        <div class="panel-heading">
+          <div>
+            <h2>Gameplay Worker</h2>
+            <p>Hiệu năng từng luồng mô phỏng</p>
+          </div>
+          <span class="count-badge" id="worker-count">0</span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">ID</th>
+                <th scope="col" class="num">Phòng</th>
+                <th scope="col" class="num">Thành viên</th>
+                <th scope="col" class="num">Tick rate</th>
+                <th scope="col">Trạng thái</th>
+              </tr>
+            </thead>
+            <tbody id="worker-rows">
+              <tr><td colspan="5" class="empty-cell">Đang chờ dữ liệu</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="panel">
+        <div class="panel-heading">
+          <div>
+            <h2>Phòng chơi</h2>
+            <p>Danh sách phòng đang hoạt động</p>
+          </div>
+          <div class="search-box">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input type="search" id="room-filter" inputmode="numeric" placeholder="Tìm Room ID" aria-label="Tìm Room ID">
+          </div>
+        </div>
+        <div class="table-scroll room-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Room ID</th>
+                <th scope="col" class="num">Thành viên</th>
+                <th scope="col" class="num">Còn sống</th>
+                <th scope="col">Trạng thái</th>
+              </tr>
+            </thead>
+            <tbody id="room-rows">
+              <tr><td colspan="4" class="empty-cell">Đang chờ dữ liệu</td></tr>
+            </tbody>
+          </table>
+        </div>
       </article>
     </section>
   </main>
